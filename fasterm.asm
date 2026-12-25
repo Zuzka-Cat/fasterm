@@ -28,6 +28,9 @@ extrn XSetWMProtocols
 extrn XGetWindowAttributes
 extrn XNextEvent
 extrn XPending
+extrn XEventsQueued
+extrn XSetErrorHandler
+extrn XRefreshKeyboardMapping
 extrn XConnectionNumber
 extrn XLookupString
 extrn XFlush
@@ -220,7 +223,10 @@ main:
   call fatal
 .display_ok:
   mov [dpy],rax
-  mov rdi,rax
+  lea rdi,[x_error]
+  ccall XSetErrorHandler
+  mov [x_previous_error],rax
+  mov rdi,[dpy]
   ccall XDefaultScreen
   mov [screen],eax
   mov rdi,[dpy]
@@ -531,6 +537,17 @@ main:
 .no_draw:
   xor edx,edx                  ; no pending frame: block until input
 .wait:
+  ; Round trips made since the queue was drained (geometry, RandR, fonts) can
+  ; leave events inside Xlib. poll() cannot see those, so never sleep on them.
+  cmp byte [resize_pending],0
+  jne .event_loop
+  mov rbx,rdx
+  mov rdi,[dpy]
+  xor esi,esi                  ; QueuedAlready: no system call
+  ccall XEventsQueued
+  test eax,eax
+  jg .event_loop
+  mov rdx,rbx
   lea rdi,[pollfds]
   mov esi,2
   xor ecx,ecx                  ; no signal-mask replacement
@@ -698,6 +715,20 @@ fill_rectangles:
   pop r12
   pop rbx
   ret
+
+; Xlib error callback: rdi=Display*, rsi=XErrorEvent*. A clipboard requestor may
+; close its window before we answer; that must not terminate this terminal.
+; Every other error keeps Xlib's default (fatal) behavior.
+x_error:
+  cmp byte [rsi+32],3           ; XErrorEvent.error_code = BadWindow
+  jne .default
+  mov rax,[rsi+16]              ; XErrorEvent.resourceid
+  cmp rax,[win]
+  je .default
+  xor eax,eax
+  ret
+.default:
+  jmp qword [x_previous_error]
 
 fatal:
   ; rdi points to a zero-terminated diagnostic string.
@@ -952,9 +983,7 @@ preload_server:
   ccall poll
   test eax,eax
   jle .loop
-  ; Preserve the original test of .events (not .revents) in this
-  ; readability-only pass; see REFACTORING.md for the deferred bug candidate.
-  test word [server_pollfd+PollFd.events],POLLIN
+  test word [server_pollfd+PollFd.revents],POLLIN
   jz .loop
   mov edi,[server_pipe]
   lea rsi,[server_events]
@@ -1169,6 +1198,9 @@ spawn_shell:
   ccall forkpty
   test eax,eax
   jz .child
+  jns .started
+  mov dword [ptyfd],-1          ; forkpty leaves the descriptor unset on error
+.started:
   mov [childpid],eax
   ret
 .child:
@@ -1194,7 +1226,7 @@ spawn_shell:
   ccall setenv
   ; Optional: -e <command> [args]. execvp uses existing argv+2 vector.
   mov eax,[cmd_argc]
-  cmp eax,2
+  cmp eax,3                     ; a bare -e has no command to run
   jl .default
   mov rbx,[cmd_argv]
   mov rdi,[rbx+8]
@@ -1289,11 +1321,30 @@ clear_row:
   call clear_row_wrap
   call rowaddr
   mov rdi,rax
-  ; Erased cells retain the active background color (BCE).
-  mov eax,[curattr]
-  shl rax,32
+  call blank_cell
   mov ecx,MAXCOL
   rep stosq
+  ret
+
+; rax = erased cell. Only the background color survives an erase (BCE);
+; underline and inverse must not appear on cells that hold no text.
+blank_cell:
+  mov eax,[curattr]
+  and eax,STYLE_BG_MASK
+  shl rax,32
+  ret
+
+; edx=source row, eax=destination row: soft-wrap state moves with the cells.
+copy_row_wrap:
+  cmp byte [altscreen],0
+  jne .done
+  add edx,[head]
+  and edx,RMASK
+  mov cl,[row_wrap+rdx]
+  add eax,[head]
+  and eax,RMASK
+  mov [row_wrap+rax],cl
+.done:
   ret
 
 clear_row_wrap:
@@ -1339,7 +1390,10 @@ mark_row:
   cmp eax,[rows]
   jae .done
   lea rdx,[dirty]
+  cmp byte [rdx+rax],2         ; keep a pending forced repaint
+  je .queued
   mov byte [rdx+rax],1
+.queued:
   mov byte [dirty_any],1
 .done:
   ret
@@ -1379,8 +1433,10 @@ scroll_up:
 .selection_shift:
   ; Selection rows are signed offsets from the live head, not screen Y.
   ; Advance their offsets with the ring head so highlights follow content.
-  cmp byte [selection_active],0
-  je .invalid
+  ; An unfinished drag needs this too, or its anchor drifts off the text.
+  mov al,[selection_active]
+  or al,[selecting]
+  jz .invalid
   dec dword [sel_anchor_y]
   dec dword [sel_end_y]
   ; Once either end of a selection is overwritten, discard the highlight.
@@ -1392,6 +1448,7 @@ scroll_up:
   jge .invalid
 .selection_expired:
   mov byte [selection_active],0
+  mov byte [selecting],0
 .invalid:
   call invalidate_all
   ret
@@ -1411,6 +1468,9 @@ scroll_up:
   mov rdi,rax
   mov ecx,MAXCOL
   rep movsq
+  lea edx,[r14+1]
+  mov eax,r14d
+  call copy_row_wrap
   inc r14d
   jmp .copy
 .wipe:
@@ -1435,6 +1495,9 @@ scroll_down:
   mov rdi,rax
   mov ecx,MAXCOL
   rep movsq
+  lea edx,[r14-1]
+  mov eax,r14d
+  call copy_row_wrap
   dec r14d
   jmp .copy
 .wipe:
@@ -1490,6 +1553,16 @@ put_rune:
   sub eax,[glyph_width]
   cmp [cursor_x],eax
   jle .fits
+  cmp dword [wrap_enable],0
+  jne .wrap_wide
+  ; Autowrap off: a wide rune overwrites the last two columns instead.
+  test eax,eax
+  jns .clamp_wide
+  xor eax,eax
+.clamp_wide:
+  mov [cursor_x],eax
+  jmp .fits
+.wrap_wide:
   call mark_soft_wrap
   mov dword [cursor_x],0
   call newline
@@ -1560,9 +1633,9 @@ parse_csi:
   ja .not_digit
   movzx edx,al
   sub edx,'0'
+  cmp byte [csi_overflow],0
+  jne .continue
   mov ecx,[csi_count]
-  cmp ecx,15
-  ja .end
   lea rdi,[csi_args]
   mov eax,[rdi+rcx*4]
   imul eax,10
@@ -1581,11 +1654,16 @@ parse_csi:
   mov byte [csi_colon_used],1
 .separator:
   cmp dword [csi_count],15
-  jae .end
+  jae .overflow
   inc dword [csi_count]
   mov ecx,[csi_count]
   lea rdx,[csi_separator]
   mov [rdx+rcx],al
+  ret
+.overflow:
+  ; Ignore excess parameters, but keep parsing: ending the sequence here
+  ; would print the rest of it as text.
+  mov byte [csi_overflow],1
   ret
 .final:
   ; CSI can have parameter-prefix bytes (<,=,>,?), colon subparameters,
@@ -1636,6 +1714,8 @@ process_byte:
   je .osc_esc
   cmp eax,5
   je .charset
+  cmp eax,6
+  je .escape_intermediate
   mov dword [parse_state],0
   ret
 .ground:
@@ -1647,6 +1727,7 @@ process_byte:
 .control:
   cmp bl,32
   jae .printable
+  mov dword [utf_need],0        ; a control byte ends a truncated rune
   cmp bl,13
   je .cr
   cmp bl,10
@@ -1655,6 +1736,7 @@ process_byte:
   je .bs
   cmp bl,9
   je .tab
+.ignored:
   ret
 .cr:
   mov dword [cursor_x],0
@@ -1684,7 +1766,7 @@ process_byte:
   ret
 .printable:
   cmp bl,7fh
-  je .done
+  je .ignored
   cmp dword [utf_need],0
   jne .utf_cont
   cmp bl,80h
@@ -1698,34 +1780,51 @@ process_byte:
   cmp bl,0f5h
   jae .replacement
   mov dword [utf_need],3
+  mov dword [utf_min],10000h
   and ebx,7
   mov [utf_code],ebx
   ret
 .two:
   mov dword [utf_need],1
+  mov dword [utf_min],80h
   and ebx,31
   mov [utf_code],ebx
   ret
 .three:
   mov dword [utf_need],2
+  mov dword [utf_min],800h
   and ebx,15
   mov [utf_code],ebx
   ret
 .utf_cont:
   cmp bl,80h
-  jb .replacement
+  jb .utf_broken
   cmp bl,0bfh
-  ja .replacement
+  ja .utf_broken
   mov eax,[utf_code]
   shl eax,6
   and ebx,63
   or eax,ebx
   mov [utf_code],eax
   dec dword [utf_need]
-  jnz .done
+  jnz .ignored                  ; must not disturb a pending wrap
+  ; Reject overlong forms, surrogates and values beyond Unicode.
+  cmp eax,[utf_min]
+  jb .replacement
+  cmp eax,10ffffh
+  ja .replacement
+  lea edx,[rax-0d800h]
+  cmp edx,800h
+  jb .replacement
   mov edi,eax
   call put_rune
   ret
+.utf_broken:
+  ; Show the truncated rune, then handle this byte in its own right.
+  mov dword [utf_need],0
+  mov edi,0fffdh
+  call put_rune
+  jmp .ground
 .replacement:
   mov dword [utf_need],0
   mov edi,0fffdh
@@ -1759,11 +1858,40 @@ process_byte:
   je .reverse_index
   cmp bl,'c'
   je .reset
+  cmp bl,'P'                  ; DCS, SOS, PM and APC carry strings that must
+  je .start_string            ; be consumed, never displayed
+  cmp bl,'X'
+  je .start_string
+  cmp bl,'^'
+  je .start_string
+  cmp bl,'_'
+  je .start_string
+  cmp bl,27
+  je .escape_again
+  cmp bl,20h
+  jb .ignored
+  cmp bl,2fh
+  ja .ignored
+  mov dword [parse_state],6   ; ESC ) 0, ESC # 8, ESC % G: one more byte
   ret
+.escape_again:
+  mov dword [parse_state],1
+  ret
+.escape_intermediate:
+  cmp bl,27
+  je .escape_again
+  cmp bl,30h
+  jb .ignored
+  mov dword [parse_state],0
+  ret
+.start_string:
+  mov byte [osc_ignore],1
+  jmp .string
 .start_csi:
   mov dword [parse_state],2
   mov byte [csi_private],0
   mov byte [csi_ignore],0
+  mov byte [csi_overflow],0
   mov byte [csi_colon_used],0
   mov dword [csi_count],0
   lea rdi,[csi_args]
@@ -1775,6 +1903,8 @@ process_byte:
   rep stosb
   ret
 .start_osc:
+  mov byte [osc_ignore],0
+.string:
   mov dword [parse_state],3
   mov dword [osc_len],0
   ret
@@ -1792,15 +1922,18 @@ process_byte:
   mov [cursor_x],eax
   mov eax,[saved_y]
   mov [cursor_y],eax
-  ret
+  jmp clamp_cursor            ; the window may have shrunk since the save
 .index:
+  mov byte [wrap_next],0
   call newline
   ret
 .next_line:
+  mov byte [wrap_next],0
   mov dword [cursor_x],0
   call newline
   ret
 .reverse_index:
+  mov byte [wrap_next],0
   mov eax,[cursor_y]
   cmp eax,[top]
   jne .rev_normal
@@ -1825,7 +1958,7 @@ process_byte:
   je .osc_bslash
   mov eax,[osc_len]
   cmp eax,510
-  jae .done
+  jae .ignored
   lea rdx,[osc_buffer]
   mov [rdx+rax],bl
   inc dword [osc_len]
@@ -1836,20 +1969,21 @@ process_byte:
 .osc_esc:
   cmp bl,'\'
   je .osc_end
-  mov dword [parse_state],3
-  ret
+  jmp .escape                 ; any other ESC aborts the string
 .osc_end:
   mov dword [parse_state],0
+  cmp byte [osc_ignore],0
+  jne .ignored
   mov eax,[osc_len]
   lea rdx,[osc_buffer]
   mov byte [rdx+rax],0
   cmp byte [osc_buffer],'0'
   je .osc_title
   cmp byte [osc_buffer],'2'
-  jne .done
+  jne .ignored
 .osc_title:
   cmp byte [osc_buffer+1],';'
-  jne .done
+  jne .ignored
   mov rdi,[dpy]
   mov rsi,[win]
   lea rdx,[title]
@@ -2063,6 +2197,21 @@ param1:
 ; csi_exec: al final byte, csi_args / csi_private / csi_count.
 csi_exec:
   mov [final_byte],al
+  ; CSI ? sequences are a separate namespace: "?u" (keyboard query) is not
+  ; restore-cursor and "?4m" (modifyOtherKeys query) is not underline.
+  cmp byte [csi_private],0
+  je .public
+  cmp al,'h'
+  je .public
+  cmp al,'l'
+  je .public
+  cmp al,'J'
+  je .public
+  cmp al,'K'
+  je .public
+  cmp al,'n'
+  jne .done
+.public:
   cmp al,'m'
   je csi_sgr
   cmp al,'H'
@@ -2176,14 +2325,18 @@ csi_exec:
   mov eax,[rows]
 .have_bot:
   dec eax
+  cmp eax,[rows]
+  jl .bottom_ok
+  mov eax,[rows]              ; an oversized bottom means the last row
+  dec eax
+.bottom_ok:
   cmp ebx,eax
   jge .done
-  cmp eax,[rows]
-  jae .done
   mov [top],ebx
   mov [bottom],eax
   mov dword [cursor_y],0
   mov dword [cursor_x],0
+  mov byte [wrap_next],0
 .done:
   ret
 .scroll_up:
@@ -2215,6 +2368,12 @@ csi_exec:
   jnz .sd_loop
   ret
 .insert_lines:
+  ; No effect outside the scroll region.
+  mov eax,[cursor_y]
+  cmp eax,[top]
+  jl .done
+  cmp eax,[bottom]
+  jg .done
   mov ebx,[cursor_y]
   mov eax,[top]
   mov [saved_top],eax
@@ -2235,6 +2394,12 @@ csi_exec:
   mov [top],eax
   ret
 .delete_lines:
+  ; No effect outside the scroll region.
+  mov eax,[cursor_y]
+  cmp eax,[top]
+  jl .done
+  cmp eax,[bottom]
+  jg .done
   mov eax,[top]
   mov [saved_top],eax
   mov eax,[cursor_y]
@@ -2248,7 +2413,7 @@ csi_exec:
   mov ebx,[rows]
 .dl_bounded:
 .dl_loop:
-  call scroll_up
+  call scroll_up.region       ; deleted lines never enter scrollback
   dec ebx
   jnz .dl_loop
   mov eax,[saved_top]
@@ -2298,7 +2463,7 @@ csi_exec:
 .ic_blank:
   mov edx,[cursor_x]
   mov ecx,ebx
-  xor eax,eax
+  call blank_cell
 .ic_clear:
   test ecx,ecx
   jle .ic_end
@@ -2334,7 +2499,7 @@ csi_exec:
   inc edx
   jmp .dc_loop
 .dc_blank:
-  xor eax,eax
+  call blank_cell
 .dc_clear:
   cmp edx,[cols]
   jge .dc_end
@@ -2437,10 +2602,15 @@ clear_range:
   sub ecx,edx
   inc ecx
   jle .none
-  ; BCE: an erase uses the current rendition, not always black.
-  mov eax,[curattr]
-  shl rax,32
+  call blank_cell
   rep stosq
+  ; Erasing through the last column also ends a soft-wrapped line here.
+  lea eax,[rbx+1]
+  cmp eax,[cols]
+  jl .marked
+  mov eax,esi
+  call clear_row_wrap
+.marked:
   mov eax,esi
   call mark_row
 .none:
@@ -2474,6 +2644,8 @@ csi_erase_display:
   jne .normal
   mov dword [histcount],0
   mov dword [view],0
+  mov byte [selection_active],0
+  call invalidate_all
   ret
 .normal:
   cmp ebx,0
@@ -2574,6 +2746,8 @@ csi_sgr:
   je .extended
   cmp eax,48
   je .extended
+  cmp eax,58                  ; underline color: parsed, not displayed
+  je .extended
   jmp .advance
 .reset:
   mov dword [curattr],STYLE_DEFAULT
@@ -2588,6 +2762,14 @@ csi_sgr:
   and dword [curattr],not STYLE_ITALIC
   jmp .advance
 .underline:
+  lea ecx,[rsi+1]
+  cmp ecx,[csi_count]
+  jg .underline_on
+  cmp byte [csi_separator+rcx],':'
+  jne .underline_on
+  cmp dword [csi_args+rcx*4],0 ; 4:0 is off, 4:1..4:5 are line styles
+  je .no_underline
+.underline_on:
   or dword [curattr],STYLE_UNDERLINE
   jmp .advance
 .no_underline:
@@ -2654,6 +2836,11 @@ csi_sgr:
   add r10d,2                 ; first RGB component for 38;2;R;G;B
   cmp byte [csi_separator+rsi+1],':'
   jne .rgb_args
+  lea ecx,[rsi+5]
+  cmp ecx,[csi_count]
+  jg .rgb_args               ; 38:2:R:G:B, without a colorspace
+  cmp byte [csi_separator+rcx],':'
+  jne .rgb_args
   inc r10d                   ; 38:2:<colorspace>:R:G:B (empty is 0)
 .rgb_args:
   lea ecx,[r10+2]
@@ -2681,10 +2868,15 @@ csi_sgr:
   mov eax,255
 .blue_ok:
   or edi,eax
+  cmp ebx,58
+  je .rgb_parsed
   call color_lookup_rgb
+.rgb_parsed:
   mov esi,r10d
   add esi,2
 .ext_set:
+  cmp ebx,58
+  je .advance
   cmp ebx,38
   jne .ext_bg
   and dword [curattr],not STYLE_INDEX_MASK
@@ -2696,6 +2888,10 @@ csi_sgr:
   or [curattr],eax
 .advance:
   inc esi
+  cmp esi,[csi_count]
+  jg .done
+  cmp byte [csi_separator+rsi],':'
+  je .advance                 ; leftover subparameters are not SGR codes
   jmp .loop
 .done:
   ret
@@ -2890,8 +3086,12 @@ csi_mode:
   mov [bracketed],al
   jmp .next
 .mouse:
-  mov al,[mode_on]
-  mov [mouse_mode],al
+  mov cl,[mode_on]            ; 1: press/release only
+  cmp eax,1002
+  jne .mouse_set
+  add cl,cl                   ; 2: also report drags
+.mouse_set:
+  mov [mouse_mode],cl
   jmp .next
 .sgr_mouse:
   mov al,[mode_on]
@@ -2912,6 +3112,17 @@ csi_mode:
 
 terminal_reset:
   mov byte [selection_active],0
+  mov byte [selecting],0
+  mov dword [cursor_show],1
+  mov dword [wrap_enable],1
+  mov byte [wrap_next],0
+  mov byte [dec_graphics],0
+  mov byte [app_cursor],0
+  mov byte [bracketed],0
+  mov byte [mouse_mode],0
+  mov byte [mouse_sgr],0
+  mov dword [saved_x],0
+  mov dword [saved_y],0
   mov dword [curattr],7
   mov dword [top],0
   mov eax,[rows]
@@ -2928,6 +3139,9 @@ terminal_reset:
   xor eax,eax
   mov ecx,MAXROW*MAXCOL
   rep stosq
+  lea rdi,[row_wrap]
+  mov ecx,RING
+  rep stosb
   call invalidate_all
   ret
 
@@ -3593,6 +3807,9 @@ render:
   mov [paint_x1+r13*4],eax
   cmp byte [dirty+r13],2
   je .commit_snapshot
+  ; The highlight is filled across the row, so repaint all of its text.
+  cmp byte [selection_active],0
+  jne .commit_snapshot
   cmp byte [paint_valid+r13],0
   je .commit_snapshot
   mov eax,r13d
@@ -4411,6 +4628,8 @@ drain_x_events:
   je .property_notify
   cmp eax,ClientMessage
   je .client
+  cmp eax,MappingNotify
+  je .mapping
   jmp .loop
 .randr_change:
   or byte [refresh_pending],2
@@ -4442,6 +4661,10 @@ drain_x_events:
   jmp .loop
 .selection_notify:
   call handle_selection_notify
+  jmp .loop
+.mapping:
+  lea rdi,[event]
+  ccall XRefreshKeyboardMapping
   jmp .loop
 .client:
   mov rax,qword [event+XClientMessage.data_l0]
@@ -4717,6 +4940,13 @@ resize_main_buffer:
   jne .not_cursor
   mov [reflow_new_y],r13d
   mov [reflow_new_x],r14d
+  ; More text follows a full row: the cursor belongs to the next one.
+  cmp r9d,r10d
+  jae .not_cursor
+  cmp r14d,[cols]
+  jb .not_cursor
+  inc dword [reflow_new_y]
+  mov dword [reflow_new_x],0
 .not_cursor:
   cmp r9d,r10d
   jae .row_end
@@ -4859,8 +5089,7 @@ resize_clear_exposed:
   call rowaddr
   mov edx,[resize_old_cols]
   lea rdi,[rax+rdx*CELL_BYTES]
-  mov eax,[curattr]
-  shl rax,32
+  call blank_cell
   rep stosq
 .next_row:
   inc dword [resize_row]
@@ -4899,6 +5128,33 @@ key_escape:
 .write:
   jmp pty_write
 
+; XLookupString yields Latin-1, and nothing for Unicode keysyms; the PTY
+; expects UTF-8. ebx = byte count in keybuf, updated on return.
+key_text_utf8:
+  cmp ebx,1
+  jg .done
+  je .latin1
+  mov edi,dword [keysym]
+  sub edi,1000100h              ; keysym = 01000000h + codepoint (>= 100h)
+  cmp edi,10ffffh-100h
+  ja .done
+  add edi,100h
+  jmp .encode
+.latin1:
+  movzx edi,byte [keybuf]
+  cmp edi,80h
+  jb .done
+.encode:
+  push r15
+  lea r15,[keybuf]
+  call utf8_append
+  lea rax,[keybuf]
+  sub r15,rax
+  mov ebx,r15d
+  pop r15
+.done:
+  ret
+
 handle_key:
   lea rdi,[event]
   lea rsi,[keybuf]
@@ -4914,7 +5170,7 @@ handle_key:
   cmp eax,ShiftMask+ControlMask
   jne .normal
   mov eax,dword [keysym]
-  and eax,0dfh
+  and eax,0ffffffdfh            ; fold case only: FF56h (Page Down) is not 'V'
   cmp eax,'C'
   je .copy
   cmp eax,'V'
@@ -4949,6 +5205,7 @@ handle_key:
   je .tab
   cmp eax,XK_Escape
   je .esc
+  call key_text_utf8
   cmp ebx,0
   jle .done
   test dword [key_state],Mod1Mask
@@ -5004,8 +5261,7 @@ handle_key:
   ret
 .send_home:
   lea rsi,[seq_home]
-  mov edx,seq_home_len
-  jmp key_escape
+  jmp .arrow                  ; same DECCKM and modifier rules as arrows
 .end:
   test dword [key_state],ShiftMask
   jz .send_end
@@ -5014,8 +5270,7 @@ handle_key:
   ret
 .send_end:
   lea rsi,[seq_end]
-  mov edx,seq_end_len
-  jmp key_escape
+  jmp .arrow
 .left:
   lea rsi,[seq_left]
   jmp .arrow
@@ -5177,9 +5432,14 @@ handle_button_release:
   je .normal_release
   test dword [event+XButton.state],ShiftMask
   jnz .normal_release
-  cmp dword [event+XButton.button],1
-  jne .done
-  mov edi,3
+  mov edi,dword [event+XButton.button]
+  dec edi
+  cmp edi,2
+  ja .done
+  cmp byte [mouse_sgr],0
+  jne .report
+  mov edi,3                   ; X10 cannot say which button was released
+.report:
   mov esi,'m'
   jmp mouse_report
 .normal_release:
@@ -5206,6 +5466,14 @@ handle_motion:
   je .normal_motion
   test dword [event+XMotion.state],ShiftMask
   jnz .normal_motion
+  cmp byte [mouse_mode],2
+  jne .done
+  call mouse_cell             ; report cell changes, not every pixel
+  cmp edx,[mouse_col_tmp]
+  jne .drag
+  cmp ecx,[mouse_row_tmp]
+  je .done
+.drag:
   mov edi,32
   mov esi,'M'
   jmp mouse_report
@@ -5263,9 +5531,14 @@ mouse_report:
   mov [r15+3],al
   mov eax,[mouse_col_tmp]
   add eax,33
+  mov ecx,255                 ; largest coordinate X10 can encode
+  cmp eax,ecx
+  cmova eax,ecx
   mov [r15+4],al
   mov eax,[mouse_row_tmp]
   add eax,33
+  cmp eax,ecx
+  cmova eax,ecx
   mov [r15+5],al
   mov edx,6
   jmp .send
@@ -5398,11 +5671,23 @@ copy_selection:
   mov ebx,[select_x1]
 .colend:
   ; Trim trailing blanks using the cell codepoint, not pasted padding.
+  ; On a soft-wrapped row, trailing spaces are part of the text.
+  mov ecx,' '
+  cmp byte [altscreen],0
+  jne .trim
+  cmp r13d,[select_y1]
+  je .trim
+  mov eax,r13d
+  add eax,[head]
+  and eax,RMASK
+  cmp byte [row_wrap+rax],0
+  je .trim
+  xor ecx,ecx
 .trim:
   cmp ebx,r12d
   jl .nextline
   mov eax,[r14+rbx*CELL_BYTES+Cell.codepoint]
-  cmp eax,' '
+  cmp eax,ecx
   ja .characters
   dec ebx
   jmp .trim
@@ -5417,7 +5702,11 @@ copy_selection:
   jae .finish
   mov edi,[r14+r12*CELL_BYTES+Cell.codepoint]
   test edi,edi
-  jz .skip_codepoint
+  jnz .append
+  test dword [r14+r12*CELL_BYTES+Cell.style],STYLE_WIDE_TRAIL
+  jnz .skip_codepoint
+  mov edi,' '                 ; a gap left by a tab or cursor movement
+.append:
   call utf8_append
 .skip_codepoint:
   inc r12d
@@ -5731,11 +6020,8 @@ paste_fetch:
   mov rdi,[prop_data]
   ccall XFree
   mov qword [prop_data],0
-  ; Deleting the INCR header acknowledges readiness for the first chunk.
-  mov rdi,[dpy]
-  mov rsi,[win]
-  mov rdx,[paste_atom]
-  ccall XDeleteProperty
+  ; XGetWindowProperty already deleted the INCR header, which tells the
+  ; owner to send. A second delete could discard its first chunk.
   ret
 .text:
   cmp dword [prop_format],8
@@ -5990,6 +6276,7 @@ section '.bss' writeable align 4096
   prop_after rq 1
   prop_data rq 1
   stack_save rq 1
+  x_previous_error rq 1
   cmd_argv rq 1
   shell_ptr rq 1
   sh_argv rq 2
@@ -6059,10 +6346,13 @@ section '.bss' writeable align 4096
   parse_state rd 1
   utf_need rd 1
   utf_code rd 1
+  utf_min rd 1
   csi_count rd 1
   csi_args rd 16
   csi_separator rb 16
   csi_colon_used rb 1
+  csi_overflow rb 1
+  osc_ignore rb 1
   osc_len rd 1
   erase_first rd 1
   erase_last rd 1

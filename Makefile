@@ -119,6 +119,8 @@ check: $(PROGRAMS) check-services
 	xvfb-run -a python3 tests/regress_cell_geometry.py ./fasterm
 	xvfb-run -a python3 tests/regress_insert_mode.py ./fasterm
 	xvfb-run -a python3 tests/regress_paste_resize.py ./fasterm
+	xvfb-run -a python3 tests/regress_resize_clipboard.py ./fasterm
+	xvfb-run -a python3 tests/regress_terminal_state.py ./fasterm
 
 # More expensive end-to-end server tests; needs XTest (libXtst).
 check-server: $(PROGRAMS)

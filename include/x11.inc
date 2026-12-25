@@ -13,6 +13,7 @@ PropertyNotify = 28
 SelectionRequest = 30
 SelectionNotify = 31
 ClientMessage = 33
+MappingNotify = 34
 KeyPressMask = 1
 ButtonPressMask = 4
 ButtonReleaseMask = 8

@@ -59,7 +59,7 @@ try:
         windows=0
         for _ in range(50):
             tree=subprocess.run(['xwininfo','-root','-tree'],capture_output=True,text=True,timeout=3).stdout
-            ids=re.findall(r'(0x[0-9a-fA-F]+) "fasterm - FASM X11 terminal"',tree)
+            ids=re.findall(r'(0x[0-9a-fA-F]+) "fasterm"',tree)
             # Idle workers precreate UNMAPPED X windows; they must not count as
             # launched/visible terminals. Check actual X11 Map State instead.
             mapped=0

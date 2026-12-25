@@ -96,8 +96,11 @@ def test_clipboard(d, folder):
         time.sleep(.15)
         assert request_text(d, requester, clipboard) == b'first clipboard text'
         select(1, len('second primary text'))
-        assert request_text(d, requester, 1) == b'second primary text'
-        assert request_text(d, requester, clipboard) == b'first clipboard text', 'PRIMARY corrupted clipboard snapshot'
+        assert x.XGetSelectionOwner(d, 1) != win, 'drag took PRIMARY ownership'
+        assert request_text(d, requester, clipboard) == b'first clipboard text', 'drag changed the clipboard snapshot'
+        send_key(d, win, ord('c'), 5)
+        time.sleep(.15)
+        assert request_text(d, requester, clipboard) == b'second primary text'
     finally:
         stop(term)
 

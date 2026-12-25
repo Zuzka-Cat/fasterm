@@ -33,7 +33,7 @@ t.XTestFakeKeyEvent.argtypes = [ct.c_void_p, ct.c_uint, ct.c_int, ct.c_ulong]
 def visible_window_ids():
     out = subprocess.run(['xwininfo', '-root', '-tree'], capture_output=True,
                          text=True, check=True, timeout=3).stdout
-    ids = re.findall(r'(0x[0-9a-fA-F]+) "fasterm - FASM X11 terminal"', out)
+    ids = re.findall(r'(0x[0-9a-fA-F]+) "fasterm"', out)
     return {win_id for win_id in ids if 'Map State: IsViewable' in
             subprocess.run(['xwininfo', '-id', win_id], capture_output=True,
                            text=True, check=True, timeout=3).stdout}
