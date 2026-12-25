@@ -62,15 +62,26 @@ Avoid `pkill fasterm`, which can close active terminal windows. Use `fasterm --s
 
 Supports bold, italic, and bold-italic fonts, 256-color and 24-bit RGB output, and cell-aligned block and box-drawing characters.
 RGB values are preserved for up to 3,840 distinct colors per session. Additional colors fall back to the xterm 256-color palette.
-Modifier combinations for arrow keys use standard xterm escape sequences, including `Ctrl+Left` and `Ctrl+Right` for word navigation where supported by the shell or application.
+Dim, strikethrough, concealed text, combining marks, block/underline/bar cursors, and synchronized output (mode 2026) are supported.
+
+### Keyboard, mouse and clipboard
+
+Keys send the same bytes as xterm, including function keys and every Shift/Alt/Ctrl combination. Dead keys, Compose and input methods work.
+Programs can enable the disambiguation level of the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/), so that `Ctrl+I` and `Tab`, for example, are distinct.
+On the main screen, `Page Up`/`Page Down` and `Shift+Home`/`Shift+End` scroll the history. In full-screen programs, the wheel sends arrow keys unless the program tracks the mouse.
+Programs can set the clipboard with OSC 52, also over SSH. They cannot read it.
 
 ## Tests
 
 ```sh
 make check             # FASM/XRandR layout checks, Python, Xvfb, Vim
 make check-server      # also requires XTest
+make check-conformance # esctest2 xterm conformance suite; downloads it on first use
 make check-services    # no X11 session required
 make clean
 ```
+
+`make check` compares key presses with a real `xterm`, so xterm and libXtst must be installed.
+`make check-conformance` runs the parts of [esctest2](https://github.com/ThomasDickey/esctest2) that current programs rely on. Left/right margins, origin mode, protected cells, 132 columns and similar VT420-era features are deliberately unsupported and skipped.
 
 Public domain. See [UNLICENSE](UNLICENSE).

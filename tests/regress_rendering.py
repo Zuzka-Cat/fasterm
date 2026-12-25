@@ -59,10 +59,11 @@ def main():
             assert at(1, 1) == (150, 60, 10), f'inverted RGB background: {at(1, 1)}'
             assert at(1, 3) == (5, 47, 129), f'colon RGB background: {at(1, 3)}'
             # Exact ink pixels are not guaranteed for antialiased thin lines.
+            # The thresholds must stay below a 25% shade block (about 105).
             # Check substantial colored coverage for braille, borders, blocks.
             def ink_mask(col):
-                return tuple((rgb(pixels, 3 + col*cw + dx, 3 + 2*ch + dy)[0] > 160
-                              and rgb(pixels, 3 + col*cw + dx, 3 + 2*ch + dy)[1] > 135)
+                return tuple((rgb(pixels, 3 + col*cw + dx, 3 + 2*ch + dy)[0] > 60
+                              and rgb(pixels, 3 + col*cw + dx, 3 + 2*ch + dy)[1] > 60)
                              for dy in range(ch) for dx in range(cw))
             for col in (0, 1, 2, 5, 6, 7, 8, 9, 12, 13, 14):
                 assert any(ink_mask(col)), f'no colored Unicode glyph ink in column {col}'

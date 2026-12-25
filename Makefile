@@ -18,10 +18,12 @@ TERM_LDFLAGS ?= -no-pie -Wl,-z,relro -Wl,-z,now -Wl,--build-id=none -Wl,-z,nosep
 TERM_LIBS    ?= -lX11 -l:libXft.so.2 -l:libXrender.so.1 -l:libXrandr.so.2 -l:libfontconfig.so.1 -lutil -ldl -pthread
 
 PROGRAMS = fasterm fasterm-launch fasterm-hotkey
+# The default Xvfb screen can be smaller than a terminal window.
+XVFB = xvfb-run -a -s "-screen 0 1280x1024x24"
 # FASM includes are source dependencies, not merely text substituted at build time.
 FASM_INCLUDES := $(wildcard include/*.inc)
 
-.PHONY: all install uninstall clean check check-server start stop status logs restart takeover update dev check-services
+.PHONY: all install uninstall clean check check-conformance check-server start stop status logs restart takeover update dev check-services
 
 all: $(PROGRAMS)
 
@@ -108,26 +110,47 @@ check: $(PROGRAMS) check-services
 	python3 tests/check_present_fasm.py
 	python3 tests/check_fasm_widths.py fasterm-launch.asm
 	python3 tests/check_fasm_widths.py fasterm-hotkey.asm
-	xvfb-run -a python3 tests/regress_scrollback_input.py ./fasterm
-	xvfb-run -a python3 tests/regress_modified_arrows.py ./fasterm
-	xvfb-run -a python3 tests/regress_altscreen_restore.py ./fasterm
-	xvfb-run -a python3 tests/regress_vim_exit.py ./fasterm
+	$(XVFB) python3 tests/regress_scrollback_input.py ./fasterm
+	$(XVFB) python3 tests/regress_modified_arrows.py ./fasterm
+	$(XVFB) python3 tests/regress_altscreen_restore.py ./fasterm
+	$(XVFB) python3 tests/regress_vim_exit.py ./fasterm
 	python3 tests/regress_unicode_fallback.py ./fasterm
-	xvfb-run -a python3 tests/regress_escape_stress.py ./fasterm
-	xvfb-run -a python3 tests/regress_rendering.py ./fasterm
-	xvfb-run -a python3 tests/regress_fullscreen_buffer.py ./fasterm
-	xvfb-run -a python3 tests/regress_cell_geometry.py ./fasterm
-	xvfb-run -a python3 tests/regress_insert_mode.py ./fasterm
-	xvfb-run -a python3 tests/regress_paste_resize.py ./fasterm
-	xvfb-run -a python3 tests/regress_resize_clipboard.py ./fasterm
-	xvfb-run -a python3 tests/regress_terminal_state.py ./fasterm
+	$(XVFB) python3 tests/regress_escape_stress.py ./fasterm
+	$(XVFB) python3 tests/regress_rendering.py ./fasterm
+	$(XVFB) python3 tests/regress_fullscreen_buffer.py ./fasterm
+	$(XVFB) python3 tests/regress_cell_geometry.py ./fasterm
+	$(XVFB) python3 tests/regress_insert_mode.py ./fasterm
+	$(XVFB) python3 tests/regress_paste_resize.py ./fasterm
+	$(XVFB) python3 tests/regress_resize_clipboard.py ./fasterm
+	$(XVFB) python3 tests/regress_terminal_state.py ./fasterm
+	$(XVFB) python3 tests/regress_modern.py ./fasterm
+	$(XVFB) python3 tests/regress_keys_xterm.py ./fasterm
+
+# esctest2, the maintained xterm conformance suite, at a pinned revision. The
+# tested variant adds DECRQCRA (screen readback) and must not be installed.
+ESCTEST_REV = 82893b9fcf97cedc5c856d70dc2fbfde8a3bc6bb
+ESCTEST_DIR = .local-build/esctest2
+
+$(ESCTEST_DIR)/.rev-$(ESCTEST_REV):
+	rm -rf "$(ESCTEST_DIR)"
+	git clone -q https://github.com/ThomasDickey/esctest2 "$(ESCTEST_DIR)"
+	git -C "$(ESCTEST_DIR)" checkout -q $(ESCTEST_REV)
+	touch $@
+
+.local-build/fasterm-conformance: fasterm.asm $(FASM_INCLUDES)
+	mkdir -p .local-build
+	$(FASM) $(FASMFLAGS) -d SCREEN_CHECKSUM=1 fasterm.asm $@.o
+	$(CC) $(TERM_LDFLAGS) -o $@ $@.o $(TERM_LIBS)
+
+check-conformance: .local-build/fasterm-conformance $(ESCTEST_DIR)/.rev-$(ESCTEST_REV)
+	$(XVFB) python3 tests/run_esctest.py $< $(ESCTEST_DIR)
 
 # More expensive end-to-end server tests; needs XTest (libXtst).
 check-server: $(PROGRAMS)
-	xvfb-run -a python3 tests/regress_preconnected.py ./fasterm ./fasterm-launch
-	xvfb-run -a python3 tests/regress_login_shell.py ./fasterm ./fasterm-launch
-	xvfb-run -a python3 tests/regress_hotkey.py ./fasterm ./fasterm-hotkey
-	xvfb-run -a python3 tests/regress_server_restart.py ./fasterm ./fasterm-hotkey
+	$(XVFB) python3 tests/regress_preconnected.py ./fasterm ./fasterm-launch
+	$(XVFB) python3 tests/regress_login_shell.py ./fasterm ./fasterm-launch
+	$(XVFB) python3 tests/regress_hotkey.py ./fasterm ./fasterm-hotkey
+	$(XVFB) python3 tests/regress_server_restart.py ./fasterm ./fasterm-hotkey
 
 clean:
 	rm -f $(PROGRAMS) fasterm.o fasterm-launch.o fasterm-hotkey.o

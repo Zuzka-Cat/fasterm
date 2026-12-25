@@ -30,6 +30,15 @@ extrn XNextEvent
 extrn XPending
 extrn XEventsQueued
 extrn XSetErrorHandler
+extrn XSetLocaleModifiers
+extrn XOpenIM
+extrn XSetIMValues
+extrn XCreateIC
+extrn XSetICFocus
+extrn XUnsetICFocus
+extrn XFilterEvent
+extrn Xutf8LookupString
+extrn XkbKeycodeToKeysym
 extrn XRefreshKeyboardMapping
 extrn XConnectionNumber
 extrn XLookupString
@@ -138,6 +147,10 @@ RING   = 2048
 RMASK  = RING-1
 ROWB   = MAXCOL*CELL_BYTES  ; 4096 bytes per row; ring stride is fixed
 PTY_READ_BYTES = 32768        ; independent of preconnected packet capacity
+OSC_CAP = 175500           ; base64 of a full clipboard buffer
+MAXCLUSTER = 4096
+CLUSTER_CELL = 80000000h  ; codepoint field holds a cluster index instead
+SYNC_TIMEOUT_NS = 150000000
 CLIPCAP = 131584          ; X11 selection transfer bound; avoid XChangeProperty BadLength
 PAD    = 3
 if ROWB <> (1 shl RBITS) | MAXCOL <> (1 shl COLBITS)
@@ -321,7 +334,7 @@ main:
 
   mov rdi,[dpy]
   mov rsi,[win]
-  mov edx,KeyPressMask+ButtonPressMask+ButtonReleaseMask+PointerMotionMask+ExposureMask+StructureNotifyMask+PropertyChangeMask
+  mov edx,KeyPressMask+ButtonPressMask+ButtonReleaseMask+PointerMotionMask+ExposureMask+StructureNotifyMask+PropertyChangeMask+FocusChangeMask
   ccall XSelectInput
   ; Present is optional and dynamically loaded: no C implementation and
   ; no hard dependency on a new shared library. Without Present, draw
@@ -377,6 +390,9 @@ main:
   mov edi,15
   call ensure_color
   mov dword [curattr],7
+  mov dword [saved_attr],7
+  mov dword [main_saved_attr],7
+  call reset_tabs
   mov dword [cursor_show],1
   mov dword [wrap_enable],1
   mov dword [bottom],23
@@ -499,6 +515,21 @@ main:
   call check_cursor
   cmp byte [dirty_any],0
   je .no_draw
+  ; Synchronized output (mode 2026): show nothing until the program finishes
+  ; its frame, but never let a stuck one freeze the window.
+  cmp byte [sync_mode],0
+  je .sync_done
+  call frame_clock
+  mov rcx,[sync_deadline]
+  sub rcx,rax
+  jle .sync_expired
+  mov qword [frame_wait],0
+  mov [frame_wait+8],rcx
+  lea rdx,[frame_wait]
+  jmp .wait
+.sync_expired:
+  mov byte [sync_mode],0
+.sync_done:
   ; One pending XPresent at most. Parsing PTY output continues but only the
   ; latest state gets drawn after the server releases the previous pixmap.
   cmp byte [present_active],0
@@ -614,6 +645,8 @@ frame_clock:
 ; The XRandR library ABI and helpers are pure FASM.
 include 'include/randr_impl.inc'
 include 'include/present_impl.inc'
+include 'include/keyboard_impl.inc'
+include 'include/report_impl.inc'
 
 ; Recreate the Xft destination. Under Present, all Xft drawing targets
 ; the retained pixmap. Otherwise draw directly into the window, avoiding the
@@ -1186,11 +1219,20 @@ preload_accept_request:
   ccall close
   jmp .wait
 
+; Programs that draw images derive the cell size from these.
+winsize_pixels:
+  movzx eax,word [winsize+WinSize.cols]
+  imul eax,[cell_w]
+  mov word [winsize+WinSize.xpixels],ax
+  movzx eax,word [winsize+WinSize.rows]
+  imul eax,[cell_h]
+  mov word [winsize+WinSize.ypixels],ax
+  ret
+
 spawn_shell:
   mov word [winsize+WinSize.rows],DEFAULT_ROWS
   mov word [winsize+WinSize.cols],DEFAULT_COLS
-  mov word [winsize+WinSize.xpixels],0
-  mov word [winsize+WinSize.ypixels],0
+  call winsize_pixels
   lea rdi,[ptyfd]
   xor esi,esi
   xor edx,edx
@@ -1521,16 +1563,122 @@ newline:
 .done:
   ret
 
+; A cell write at column edx, width ecx, in row rax can cut a double-width
+; character in half. Blank the half that would be left behind.
+; Preserves rax, rcx, rdx.
+split_wide:
+  test dword [rax+rdx*CELL_BYTES+Cell.style],STYLE_WIDE_TRAIL
+  jz .right
+  test edx,edx
+  jz .right
+  mov dword [rax+rdx*CELL_BYTES-CELL_BYTES+Cell.codepoint],0
+.right:
+  lea r8d,[rdx+rcx]
+  cmp r8d,[cols]
+  jge .done
+  and dword [rax+r8*CELL_BYTES+Cell.style],not STYLE_WIDE_TRAIL
+.done:
+  ret
+
+; Attach the zero-width mark in edi to the character before the cursor.
+; Joiners and variation selectors need text shaping, so they are dropped.
+combine_mark:
+  cmp edi,300h
+  jb .done
+  lea eax,[rdi-200bh]
+  cmp eax,206fh-200bh
+  jbe .done
+  lea eax,[rdi-0fe00h]
+  cmp eax,15
+  jbe .done
+  cmp edi,0feffh
+  je .done
+  mov eax,[cursor_y]
+  call rowaddr
+  mov edx,[cursor_x]
+  cmp byte [wrap_next],0
+  jne .column
+  dec edx
+  js .done
+.column:
+  test dword [rax+rdx*CELL_BYTES+Cell.style],STYLE_WIDE_TRAIL
+  jz .cell
+  dec edx
+  js .done
+.cell:
+  lea r10,[rax+rdx*CELL_BYTES]
+  mov ecx,[r10+Cell.codepoint]
+  test ecx,ecx
+  jz .done
+  ; Build {count, base, marks...} in cluster_new.
+  pxor xmm0,xmm0
+  movdqu dqword [cluster_new],xmm0
+  movdqu dqword [cluster_new+16],xmm0
+  mov dword [cluster_new],1
+  mov [cluster_new+4],ecx
+  test ecx,ecx
+  jns .append
+  and ecx,7fffffffh
+  shl rcx,5
+  movdqu xmm0,dqword [clusters+rcx]
+  movdqu xmm1,dqword [clusters+rcx+16]
+  movdqu dqword [cluster_new],xmm0
+  movdqu dqword [cluster_new+16],xmm1
+.append:
+  mov ecx,[cluster_new]
+  cmp ecx,7
+  jae .done
+  inc ecx
+  mov [cluster_new],ecx
+  mov [cluster_new+rcx*4],edi
+  ; Reuse an identical cluster; repainted text must not fill the table.
+  movdqu xmm0,dqword [cluster_new]
+  movdqu xmm1,dqword [cluster_new+16]
+  xor ecx,ecx
+  lea rdx,[clusters]
+.find:
+  cmp ecx,[cluster_count]
+  jae .insert
+  movdqu xmm2,[rdx]
+  movdqu xmm3,[rdx+16]
+  pxor xmm2,xmm0
+  pxor xmm3,xmm1
+  por xmm2,xmm3
+  ptest xmm2,xmm2
+  jz .store
+  add rdx,32
+  inc ecx
+  jmp .find
+.insert:
+  cmp ecx,MAXCLUSTER
+  jae .done
+  movdqu [rdx],xmm0
+  movdqu [rdx+16],xmm1
+  inc dword [cluster_count]
+.store:
+  or ecx,CLUSTER_CELL
+  mov [r10+Cell.codepoint],ecx
+  mov eax,[cursor_y]
+  jmp mark_row
+.done:
+  ret
+
 ; Put UTF-32 codepoint in edi. Width from wcwidth for non-ASCII.
 put_rune:
   push rbx
   mov ebx,edi
   mov dword [glyph_width],1
+  mov [last_rune],edi          ; for REP
   cmp ebx,128
   jb .have_width
   ccall wcwidth
   cmp eax,1
   jge .width_good
+  test eax,eax
+  jnz .not_mark
+  mov edi,ebx
+  call combine_mark
+.not_mark:
   pop rbx
   ret
 .width_good:
@@ -1569,6 +1717,13 @@ put_rune:
 .fits:
   mov eax,[cursor_y]
   call rowaddr
+  mov edx,[cursor_x]
+  mov ecx,[glyph_width]
+  cmp byte [insert_mode],0
+  je .split
+  xor ecx,ecx
+.split:
+  call split_wide
   cmp byte [insert_mode],0
   je .no_insert
   ; DECTCEM/IRM insertion: move screen cells right when enabled.
@@ -1619,14 +1774,6 @@ put_rune:
 
 ; CSI parsing: up to 16 numeric args. Unspecified args read as zero.
 parse_csi:
-  cmp al,'?'
-  jne .not_priv
-  ; DEC private CSI is the only extra parameter introducer we implement.
-  cmp dword [csi_count],0
-  jne .unsupported
-  mov byte [csi_private],1
-  ret
-.not_priv:
   cmp al,'0'
   jb .not_digit
   cmp al,'9'
@@ -1669,14 +1816,28 @@ parse_csi:
   ; CSI can have parameter-prefix bytes (<,=,>,?), colon subparameters,
   ; and intermediate bytes (20h..2fh). Never render those bytes as text
   ; just because we do not implement the corresponding extension.
-  ; Vim sends CSI > 4 ; m (xterm modifyOtherKeys reset) on exit.
   cmp al,40h
   jae .terminator
   cmp al,20h
-  jae .unsupported
+  jae .prefix
   cmp al,27
   jne .continue
   mov dword [parse_state],1   ; ESC aborts current CSI, starts a new one
+  ret
+.prefix:
+  cmp byte [csi_inter],0
+  jne .unsupported
+  cmp al,2fh
+  ja .private
+  mov [csi_inter],al
+  ret
+.private:                     ; < = > ? are only valid before parameters
+  movzx ecx,byte [csi_private]
+  or ecx,[csi_count]
+  jne .unsupported
+  cmp dword [csi_args],0
+  jne .unsupported
+  mov [csi_private],al
   ret
 .unsupported:
   mov byte [csi_ignore],1
@@ -1732,6 +1893,10 @@ process_byte:
   je .cr
   cmp bl,10
   je .lf
+  cmp bl,11
+  je .lf
+  cmp bl,12
+  je .lf
   cmp bl,8
   je .bs
   cmp bl,9
@@ -1754,16 +1919,8 @@ process_byte:
   mov byte [wrap_next],0
   ret
 .tab:
-  mov eax,[cursor_x]
-  add eax,8
-  and eax,-8
-  cmp eax,[cols]
-  jl .tab_ok
-  mov eax,[cols]
-  dec eax
-.tab_ok:
-  mov [cursor_x],eax
-  ret
+  mov eax,1
+  jmp tab_forward
 .printable:
   cmp bl,7fh
   je .ignored
@@ -1847,13 +2004,15 @@ process_byte:
   cmp bl,'('
   je .charset_esc
   cmp bl,'7'
-  je .save_cursor
+  je save_cursor
   cmp bl,'8'
-  je .restore_cursor
+  je restore_cursor
   cmp bl,'D'
   je .index
   cmp bl,'E'
   je .next_line
+  cmp bl,'H'
+  je .set_tab
   cmp bl,'M'
   je .reverse_index
   cmp bl,'c'
@@ -1890,6 +2049,7 @@ process_byte:
 .start_csi:
   mov dword [parse_state],2
   mov byte [csi_private],0
+  mov byte [csi_inter],0
   mov byte [csi_ignore],0
   mov byte [csi_overflow],0
   mov byte [csi_colon_used],0
@@ -1911,18 +2071,10 @@ process_byte:
 .charset_esc:
   mov dword [parse_state],5
   ret
-.save_cursor:
+.set_tab:
   mov eax,[cursor_x]
-  mov [saved_x],eax
-  mov eax,[cursor_y]
-  mov [saved_y],eax
+  mov byte [tab_stops+rax],1
   ret
-.restore_cursor:
-  mov eax,[saved_x]
-  mov [cursor_x],eax
-  mov eax,[saved_y]
-  mov [cursor_y],eax
-  jmp clamp_cursor            ; the window may have shrunk since the save
 .index:
   mov byte [wrap_next],0
   call newline
@@ -1957,7 +2109,7 @@ process_byte:
   cmp bl,27
   je .osc_bslash
   mov eax,[osc_len]
-  cmp eax,510
+  cmp eax,OSC_CAP
   jae .ignored
   lea rdx,[osc_buffer]
   mov [rdx+rax],bl
@@ -1977,18 +2129,7 @@ process_byte:
   mov eax,[osc_len]
   lea rdx,[osc_buffer]
   mov byte [rdx+rax],0
-  cmp byte [osc_buffer],'0'
-  je .osc_title
-  cmp byte [osc_buffer],'2'
-  jne .ignored
-.osc_title:
-  cmp byte [osc_buffer+1],';'
-  jne .ignored
-  mov rdi,[dpy]
-  mov rsi,[win]
-  lea rdx,[title]
-  ccall XStoreName
-  ret
+  jmp osc_execute
 .charset:
   mov dword [parse_state],0
   cmp bl,'0'
@@ -2113,6 +2254,10 @@ feed_bytes:
   mov eax,[cursor_y]
   call rowaddr
   mov edx,[cursor_x]
+  mov ecx,8
+  call split_wide
+  movzx ecx,byte [r12+7]
+  mov [last_rune],ecx
   lea rax,[rax+rdx*CELL_BYTES]
   movdqu [rax],xmm0
   movdqu [rax+16],xmm2
@@ -2159,6 +2304,10 @@ feed_bytes:
   mov eax,[cursor_y]
   call rowaddr
   mov edx,[cursor_x]
+  mov ecx,4
+  call split_wide
+  movzx ecx,byte [r12+3]
+  mov [last_rune],ecx
   lea rax,[rax+rdx*CELL_BYTES]
   movdqu [rax],xmm0
   movdqu [rax+16],xmm2
@@ -2197,10 +2346,37 @@ param1:
 ; csi_exec: al final byte, csi_args / csi_private / csi_count.
 csi_exec:
   mov [final_byte],al
-  ; CSI ? sequences are a separate namespace: "?u" (keyboard query) is not
-  ; restore-cursor and "?4m" (modifyOtherKeys query) is not underline.
-  cmp byte [csi_private],0
-  je .public
+  ; Prefixes and intermediates are separate namespaces: "?u" is a keyboard
+  ; query, not restore-cursor, and ">4m" is not underline.
+  cmp byte [csi_inter],0
+  jne csi_intermediate
+  mov cl,[csi_private]
+  test cl,cl
+  jz .public
+  cmp cl,'?'
+  je .question
+  cmp cl,'>'
+  je .greater
+  cmp al,'u'
+  jne .done
+  cmp cl,'<'
+  je kitty_pop
+  jmp kitty_set
+.greater:
+  cmp al,'u'
+  je kitty_push
+  lea rsi,[device_id2]
+  mov edx,device_id2_len
+  cmp al,'c'
+  je pty_write
+  lea rsi,[version_reply]
+  mov edx,version_reply_len
+  cmp al,'q'
+  je pty_write
+  ret
+.question:
+  cmp al,'u'
+  je report_kitty_flags
   cmp al,'h'
   je .public
   cmp al,'l'
@@ -2259,23 +2435,101 @@ csi_exec:
   cmp al,'l'
   je .resetmode
   cmp al,'s'
-  je .save
+  je save_cursor
   cmp al,'u'
-  je .restore
+  je restore_cursor
   cmp al,'n'
   je .status
   cmp al,'c'
   je .identity
+  cmp al,'b'
+  je .repeat
+  cmp al,'I'
+  je .tab_forward
+  cmp al,'Z'
+  je .tab_backward
+  cmp al,'g'
+  je .clear_tabs
+  cmp al,'`'
+  je .col
+  cmp al,'a'
+  je .right
+  cmp al,'e'
+  je .down_absolute
+  cmp al,'t'
+  je report_size
   ret
+.repeat:
+  xor edi,edi
+  call param1
+  mov ebx,eax
+.repeat_loop:
+  mov edi,[last_rune]
+  test edi,edi
+  jz .done
+  call put_rune
+  dec ebx
+  jnz .repeat_loop
+  ret
+.tab_forward:
+  xor edi,edi
+  call param1
+  jmp tab_forward
+.tab_backward:
+  xor edi,edi
+  call param1
+  jmp tab_backward
+.clear_tabs:
+  mov eax,[csi_args]
+  mov ecx,[cursor_x]
+  test eax,eax
+  jnz .clear_all_tabs
+  mov [tab_stops+rcx],al
+  ret
+.clear_all_tabs:
+  cmp eax,3
+  jne .done
+  lea rdi,[tab_stops]
+  xor eax,eax
+  mov ecx,MAXCOL
+  rep stosb
+  ret
+.down_absolute:
+  xor edi,edi
+  call param1
+  add [cursor_y],eax
+  jmp clamp_cursor
 .up:
   xor edi,edi
   call param1
-  sub [cursor_y],eax
+.move_up:
+  ; Movement stops at the scroll margin unless it starts beyond it.
+  mov ecx,[cursor_y]
+  xor edx,edx
+  cmp ecx,[top]
+  jl .up_limit
+  mov edx,[top]
+.up_limit:
+  sub ecx,eax
+  cmp ecx,edx
+  cmovl ecx,edx
+  mov [cursor_y],ecx
   jmp clamp_cursor
 .down:
   xor edi,edi
   call param1
-  add [cursor_y],eax
+.move_down:
+  mov ecx,[cursor_y]
+  mov edx,[bottom]
+  cmp ecx,edx
+  jle .down_limit
+  mov edx,[rows]
+  dec edx
+.down_limit:
+  add ecx,eax
+  cmp ecx,edx
+  cmovg ecx,edx
+  mov [cursor_y],ecx
   jmp clamp_cursor
 .right:
   xor edi,edi
@@ -2290,15 +2544,13 @@ csi_exec:
 .next:
   xor edi,edi
   call param1
-  add [cursor_y],eax
   mov dword [cursor_x],0
-  jmp clamp_cursor
+  jmp .move_down
 .prev:
   xor edi,edi
   call param1
-  sub [cursor_y],eax
   mov dword [cursor_x],0
-  jmp clamp_cursor
+  jmp .move_up
 .col:
   xor edi,edi
   call param1
@@ -2440,6 +2692,9 @@ csi_exec:
   mov ebx,eax
   mov eax,[cursor_y]
   call rowaddr
+  mov edx,[cursor_x]
+  xor ecx,ecx
+  call split_wide
   mov r8,rax
   mov eax,[cols]
   sub eax,[cursor_x]
@@ -2481,13 +2736,18 @@ csi_exec:
   mov ebx,eax
   mov eax,[cursor_y]
   call rowaddr
-  mov r8,rax
+  mov r9,rax
   mov eax,[cols]
   sub eax,[cursor_x]
   cmp ebx,eax
   jle .dc_have
   mov ebx,eax
 .dc_have:
+  mov rax,r9
+  mov edx,[cursor_x]
+  mov ecx,ebx
+  call split_wide
+  mov r8,r9
   mov edx,[cursor_x]
 .dc_loop:
   mov ecx,edx
@@ -2516,46 +2776,14 @@ csi_exec:
 .resetmode:
   xor edx,edx
   jmp csi_mode
-.save:
-  mov eax,[cursor_x]
-  mov [saved_x],eax
-  mov eax,[cursor_y]
-  mov [saved_y],eax
-  ret
-.restore:
-  mov eax,[saved_x]
-  mov [cursor_x],eax
-  mov eax,[saved_y]
-  mov [cursor_y],eax
-  jmp clamp_cursor
 .status:
   cmp dword [csi_args],6
   jne .ready
-  ; Cursor position report ESC[row;colR; variable-length decimal.
-  push r15
-  lea r15,[reply_buf]
-  mov byte [r15],27
-  mov byte [r15+1],'['
-  add r15,2
-  mov eax,[cursor_y]
-  inc eax
-  call append_dec
-  mov byte [r15],';'
-  inc r15
-  mov eax,[cursor_x]
-  inc eax
-  call append_dec
-  mov byte [r15],'R'
-  inc r15
-  lea rax,[reply_buf]
-  sub r15,rax
-  mov rdx,r15
-  lea rsi,[reply_buf]
-  call pty_write
-  pop r15
-  ret
+  jmp report_cursor
 .ready:
   cmp dword [csi_args],5
+  jne .done
+  cmp byte [csi_private],0
   jne .done
   lea rsi,[status_ok]
   mov edx,status_ok_len
@@ -2597,11 +2825,12 @@ clear_range:
   mov ebx,ecx
   mov eax,esi
   call rowaddr
-  lea rdi,[rax+rdx*CELL_BYTES]
   mov ecx,ebx
   sub ecx,edx
   inc ecx
   jle .none
+  call split_wide
+  lea rdi,[rax+rdx*CELL_BYTES]
   call blank_cell
   rep stosq
   ; Erasing through the last column also ends a soft-wrapped line here.
@@ -2707,6 +2936,18 @@ csi_sgr:
   je .reset
   cmp eax,1
   je .bold
+  cmp eax,2
+  je .dim
+  cmp eax,8
+  je .invisible
+  cmp eax,28
+  je .visible
+  cmp eax,9
+  je .strike
+  cmp eax,29
+  je .no_strike
+  cmp eax,21
+  je .underline_on            ; double underline, drawn as a single one
   cmp eax,22
   je .normal
   cmp eax,3
@@ -2755,6 +2996,21 @@ csi_sgr:
 .bold:
   or dword [curattr],STYLE_BOLD
   jmp .advance
+.dim:
+  or dword [curattr],STYLE_DIM
+  jmp .advance
+.invisible:
+  or dword [curattr],STYLE_INVISIBLE
+  jmp .advance
+.visible:
+  and dword [curattr],7fffffffh
+  jmp .advance
+.strike:
+  or dword [curattr],STYLE_STRIKE
+  jmp .advance
+.no_strike:
+  and dword [curattr],not STYLE_STRIKE
+  jmp .advance
 .italic:
   or dword [curattr],STYLE_ITALIC
   jmp .advance
@@ -2776,7 +3032,7 @@ csi_sgr:
   and dword [curattr],not STYLE_UNDERLINE
   jmp .advance
 .normal:
-  and dword [curattr],not STYLE_BOLD
+  and dword [curattr],not (STYLE_BOLD+STYLE_DIM)
   jmp .advance
 .inverse:
   or dword [curattr],STYLE_INVERSE
@@ -2934,6 +3190,14 @@ csi_mode:
   je .mouse
   cmp eax,1002
   je .mouse
+  cmp eax,1003
+  je .mouse
+  cmp eax,1004
+  je .focus
+  cmp eax,1007
+  je .alternate_scroll
+  cmp eax,2026
+  je .synchronized
   cmp eax,1006
   je .sgr_mouse
   cmp eax,1
@@ -2956,17 +3220,10 @@ csi_mode:
   ; DECSC/DECRC without changing the active screen.
   cmp byte [mode_on],0
   je .private_restore
-  mov eax,[cursor_x]
-  mov [saved_x],eax
-  mov eax,[cursor_y]
-  mov [saved_y],eax
+  call save_cursor
   jmp .next
 .private_restore:
-  mov eax,[saved_x]
-  mov [cursor_x],eax
-  mov eax,[saved_y]
-  mov [cursor_y],eax
-  call clamp_cursor
+  call restore_cursor
   jmp .next
 .altscreen:
   mov al,[mode_on]
@@ -2985,6 +3242,10 @@ csi_mode:
   mov [main_saved_x],eax
   mov eax,[saved_y]
   mov [main_saved_y],eax
+  mov eax,[saved_attr]
+  mov [main_saved_attr],eax
+  mov al,[saved_graphics]
+  mov [main_saved_graphics],al
   mov eax,[curattr]
   mov [main_attr],eax
   mov eax,[top]
@@ -3019,10 +3280,8 @@ csi_mode:
   xor eax,eax
   mov ecx,MAXROW*MAXCOL
   rep stosq
-  mov dword [cursor_x],0
-  mov dword [cursor_y],0
-  mov dword [saved_x],0
-  mov dword [saved_y],0
+  call reset_saved_cursor
+  call kitty_swap_screens
   mov dword [top],0
   mov eax,[rows]
   dec eax
@@ -3035,6 +3294,7 @@ csi_mode:
   call invalidate_all
   jmp .next
 .restore_main:
+  call kitty_swap_screens
   mov byte [altscreen],0
   mov byte [selecting],0
   mov byte [selection_active],0
@@ -3046,6 +3306,10 @@ csi_mode:
   mov [saved_x],eax
   mov eax,[main_saved_y]
   mov [saved_y],eax
+  mov eax,[main_saved_attr]
+  mov [saved_attr],eax
+  mov al,[main_saved_graphics]
+  mov [saved_graphics],al
   mov eax,[main_attr]
   mov [curattr],eax
   mov eax,[main_top]
@@ -3087,11 +3351,32 @@ csi_mode:
   jmp .next
 .mouse:
   mov cl,[mode_on]            ; 1: press/release only
-  cmp eax,1002
-  jne .mouse_set
+  cmp eax,1000
+  je .mouse_set
   add cl,cl                   ; 2: also report drags
+  cmp eax,1002
+  je .mouse_set
+  add cl,[mode_on]            ; 3: report all motion
 .mouse_set:
   mov [mouse_mode],cl
+  jmp .next
+.focus:
+  mov al,[mode_on]
+  mov [focus_mode],al
+  jmp .next
+.alternate_scroll:
+  mov al,[mode_on]
+  xor al,1
+  mov [alt_scroll_off],al
+  jmp .next
+.synchronized:
+  mov al,[mode_on]
+  mov [sync_mode],al
+  test al,al
+  jz .next
+  call frame_clock
+  add rax,SYNC_TIMEOUT_NS
+  mov [sync_deadline],rax
   jmp .next
 .sgr_mouse:
   mov al,[mode_on]
@@ -3121,8 +3406,15 @@ terminal_reset:
   mov byte [bracketed],0
   mov byte [mouse_mode],0
   mov byte [mouse_sgr],0
-  mov dword [saved_x],0
-  mov dword [saved_y],0
+  mov byte [focus_mode],0
+  mov byte [alt_scroll_off],0
+  mov byte [sync_mode],0
+  mov byte [cursor_style],0
+  pxor xmm0,xmm0
+  movdqu dqword [kitty_state],xmm0
+  movdqu dqword [kitty_other],xmm0
+  call reset_saved_cursor
+  call reset_tabs
   mov dword [curattr],7
   mov dword [top],0
   mov eax,[rows]
@@ -3293,12 +3585,65 @@ color_lookup_rgb:
   add eax,16
   ret
 
-; Get a color, allocate only on first use. Input edi = 12-bit color index.
+; edi = color index (PALETTE_CAP+n is color n, dimmed); eax = 0RRGGBBh.
+color_rgb:
+  push rbx
+  mov ebx,edi
+  and ebx,PALETTE_CAP-1
+  mov r9d,edi
+  cmp ebx,255
+  ja .custom
+  cmp ebx,15
+  jg .other
+  mov eax,[ansi16+rbx*4]
+  jmp .ready
+.other:
+  cmp ebx,231
+  jg .gray
+  lea eax,[rbx-16]
+  xor edx,edx
+  mov ecx,36
+  div ecx
+  mov esi,eax                  ; red 0..5
+  mov eax,edx
+  xor edx,edx
+  mov ecx,6
+  div ecx                      ; eax=green, edx=blue
+  movzx ecx,byte [cube+rsi]
+  shl ecx,8
+  mov cl,[cube+rax]
+  shl ecx,8
+  mov cl,[cube+rdx]
+  mov eax,ecx
+  jmp .ready
+.custom:
+  mov eax,[rgb_values+rbx*4]
+  jmp .ready
+.gray:
+  lea eax,[rbx-232]
+  imul eax,10
+  add eax,8
+  imul eax,010101h
+.ready:
+  test r9d,PALETTE_CAP
+  jz .done
+  ; Dim: halfway towards the default background.
+  shr eax,1
+  and eax,7f7f7fh
+  mov ecx,[ansi16]
+  shr ecx,1
+  and ecx,7f7f7fh
+  add eax,ecx
+.done:
+  pop rbx
+  ret
+
+; Get a color, allocate only on first use. Input edi = 13-bit color index.
 ; Return rax = &XftColor. Does not preserve caller-saved registers.
 ensure_color:
   push rbx
   mov ebx,edi
-  cmp ebx,PALETTE_CAP-1
+  cmp ebx,PALETTE_CAP*2-1
   jbe .valid
   mov ebx,7
 .valid:
@@ -3308,47 +3653,8 @@ ensure_color:
   lea rcx,[color_ready]
   cmp byte [rcx+rbx],0
   jne .done
-  cmp ebx,255
-  ja .custom
-  cmp ebx,15
-  jg .other
-  lea rcx,[ansi16]
-  mov eax,[rcx+rbx*4]
-  jmp .convert
-.other:
-  cmp ebx,231
-  jg .gray
-  mov eax,ebx
-  sub eax,16
-  xor edx,edx
-  mov ecx,36
-  div ecx
-  mov esi,eax                  ; red 0..5
-  mov eax,edx
-  xor edx,edx
-  mov ecx,6
-  div ecx
-  mov edi,eax                  ; green 0..5
-  mov ecx,edx                  ; blue 0..5
-  lea r8,[cube]
-  movzx eax,byte [r8+rsi]
-  shl eax,16
-  movzx edx,byte [r8+rdi]
-  shl edx,8
-  or eax,edx
-  movzx edx,byte [r8+rcx]
-  or eax,edx
-  jmp .convert
-.custom:
-  mov eax,[rgb_values+rbx*4]
-  jmp .convert
-.gray:
-  mov eax,ebx
-  sub eax,232
-  imul eax,10
-  add eax,8
-  imul eax,010101h
-.convert:
+  mov edi,ebx
+  call color_rgb
   ; XRenderColor {uint16 red,green,blue,alpha}
   mov ecx,eax
   shr ecx,16
@@ -3399,6 +3705,14 @@ cell_colors:
   jz .done
   xchg eax,edx
 .done:
+  test edi,STYLE_DIM
+  jz .not_dim
+  or eax,PALETTE_CAP
+.not_dim:
+  test edi,edi
+  jns .visible
+  mov eax,edx                 ; concealed text takes the background color
+.visible:
   ret
 
 ; Pick an Xft face for the SGR bold/italic attributes. Lazy loading keeps the
@@ -4212,131 +4526,22 @@ render:
   mov edi,[r14+r12*CELL_BYTES+Cell.style]
   call cell_colors
   mov ebx,eax
-  mov edi,[r14+r12*CELL_BYTES+Cell.codepoint]
-  call draw_graphics
-  test eax,eax
-  jz .u_text
+  call draw_unicode_cell
   inc r12d
   jmp .fg_loop
-.u_text:
-  mov edi,[r14+r12*CELL_BYTES+Cell.style]
-  call select_font
-  mov [unicode_font_tmp],rax
-  mov rsi,rax
-  mov rdi,[dpy]
-  mov edx,[r14+r12*CELL_BYTES+Cell.codepoint]
-  ccall XftCharExists
-  ; XftCharExists may clobber RDX (a caller-saved argument register).
-  ; Search our small fallback-font cache before asking Fontconfig to resolve
-  ; this codepoint. In particular, monospace fonts often omit U+2800 braille
-  ; even though another installed font contains it.
-  test eax,eax
-  jnz .u_font_ready
-  xor r15d,r15d
-.u_cached:
-  cmp r15d,16
-  jge .u_open
-  mov rsi,[fallback_fonts+r15*8]
-  test rsi,rsi
-  jz .u_open
-  mov rdi,[dpy]
-  mov edx,[r14+r12*CELL_BYTES+Cell.codepoint]
-  ccall XftCharExists
-  test eax,eax
-  jnz .u_cache_hit
-  inc r15d
-  jmp .u_cached
-.u_cache_hit:
-  mov rax,[fallback_fonts+r15*8]
-  mov [unicode_font_tmp],rax
-  jmp .u_font_ready
-.u_open:
-  ; A charset-constrained font pattern asks Fontconfig for a real glyph,
-  ; rather than picking an unrelated language-specific fallback font.
-  lea rdi,[fallback_pattern]
-  mov esi,96
-  lea rdx,[fallback_format]
-  mov ecx,[r14+r12*CELL_BYTES+Cell.codepoint]
-  xor eax,eax
-  ccall snprintf
-  mov rdi,[dpy]
-  mov esi,[screen]
-  lea rdx,[fallback_pattern]
-  ccall XftFontOpenName
-  test rax,rax
-  jz .u_font_ready
-  mov [unicode_font_tmp],rax
-  ; Round-robin bounded cache. Dropped fonts can no longer be referenced by
-  ; any queued Xft drawing operation (XftDrawString32 is synchronous).
-  mov r15d,[fallback_next]
-  mov rdx,[fallback_fonts+r15*8]
-  test rdx,rdx
-  jz .u_keep
-  mov rdi,[dpy]
-  mov rsi,rdx
-  ccall XftFontClose
-.u_keep:
-  mov rax,[unicode_font_tmp]
-  mov [fallback_fonts+r15*8],rax
-  inc r15d
-  and r15d,15
-  mov [fallback_next],r15d
-.u_font_ready:
-  ; Restrict ink to the rune's allotted one or two terminal cells.
-  ; Fallback fonts have different advances, especially for symbol glyphs.
-  mov eax,r12d
-  imul eax,[cell_w]
-  add eax,PAD
-  mov word [glyph_clip+XRectangle.x],ax
-  mov eax,[paint_y]
-  mov word [glyph_clip+XRectangle.y],ax
-  mov eax,[cell_w]
-  lea edx,[r12+1]
-  cmp edx,[cols]
-  jge .clip_single
-  test dword [r14+rdx*CELL_BYTES+Cell.style],STYLE_WIDE_TRAIL
-  jz .clip_single
-  add eax,eax
-.clip_single:
-  mov word [glyph_clip+XRectangle.width],ax
-  mov eax,[cell_h]
-  mov word [glyph_clip+XRectangle.height],ax
-  mov rdi,[draw]
-  xor esi,esi
-  xor edx,edx
-  lea rcx,[glyph_clip]
-  mov r8d,1
-  ccall XftDrawSetClipRectangles
-  mov edi,ebx
-  call ensure_color
-  mov rdi,[draw]
-  mov rsi,rax
-  mov rdx,[unicode_font_tmp]
-  mov ecx,r12d
-  imul ecx,[cell_w]
-  add ecx,PAD
-  mov r8d,[paint_y]
-  add r8d,[ascent]
-  lea r9,[r14+r12*CELL_BYTES+Cell.codepoint]
-  mov [stack_save],rsp
-  and rsp,-16
-  sub rsp,16
-  mov qword [rsp],1
-  call XftDrawString32
-  mov rsp,[stack_save]
-  mov rdi,[draw]
-  xor esi,esi
-  ccall XftDrawSetClip
-  inc r12d
-  jmp .fg_loop
-; SGR underline, grouped in contiguous foreground-color runs.
+; Underline, then strikethrough, in contiguous foreground-color runs.
 .underline_start:
+  mov dword [line_style],STYLE_UNDERLINE
+  mov eax,[cell_h]
+  sub eax,2
+  mov [line_y],eax
+.line_start:
   mov r12d,[paint_x0+r13*4]
 .ul_loop:
   cmp r12d,[paint_x1+r13*4]
-  jge .row_next
+  jge .line_done
   mov edi,[r14+r12*CELL_BYTES+Cell.style]
-  test edi,STYLE_UNDERLINE
+  test edi,[line_style]
   jz .ul_next
   call cell_colors
   mov ebx,eax
@@ -4346,7 +4551,7 @@ render:
   cmp r12d,[paint_x1+r13*4]
   jge .ul_draw
   mov edi,[r14+r12*CELL_BYTES+Cell.style]
-  test edi,STYLE_UNDERLINE
+  test edi,[line_style]
   jz .ul_draw
   call cell_colors
   cmp eax,ebx
@@ -4360,8 +4565,7 @@ render:
   imul edx,[cell_w]
   add edx,PAD
   mov ecx,[paint_y]
-  add ecx,[cell_h]
-  sub ecx,2
+  add ecx,[line_y]
   mov r8d,r12d
   sub r8d,r15d
   imul r8d,[cell_w]
@@ -4371,6 +4575,16 @@ render:
 .ul_next:
   inc r12d
   jmp .ul_loop
+.line_done:
+  cmp dword [line_style],STYLE_STRIKE
+  je .row_next
+  mov dword [line_style],STYLE_STRIKE
+  mov eax,[ascent]
+  mov ecx,eax
+  shr ecx,2
+  sub eax,ecx
+  mov [line_y],eax              ; about the middle of lowercase letters
+  jmp .line_start
 .row_next:
   inc r13d
   jmp .row
@@ -4387,45 +4601,57 @@ render:
   cmp eax,[rows]
   jae .flush
   call rowaddr
-  mov edx,[cursor_x]
-  lea r14,[rax+rdx*CELL_BYTES]
-  ; white cursor rectangle
-  mov edi,15
+  mov r14,rax
+  mov r12d,[cursor_x]
+  mov eax,[cursor_y]
+  imul eax,[cell_h]
+  add eax,PAD
+  mov [paint_y],eax
+  mov edi,15                    ; white
   call ensure_color
-  mov rsi,rax
+  mov r15,rax
+  mov edx,r12d
+  call cell_width
+  mov r8d,eax
+  mov rsi,r15
   mov rdi,[draw]
-  mov edx,[cursor_x]
+  mov edx,r12d
   imul edx,[cell_w]
   add edx,PAD
-  mov ecx,[cursor_y]
-  imul ecx,[cell_h]
-  add ecx,PAD
-  mov r8d,[cell_w]
+  mov ecx,[paint_y]
   mov r9d,[cell_h]
+  cmp byte [cursor_style],1
+  jb .cursor_fill
+  ja .cursor_bar
+  add ecx,r9d
+  sub ecx,2
+  mov r9d,2
+  jmp .cursor_fill
+.cursor_bar:
+  mov r8d,2
+.cursor_fill:
   ccall XftDrawRect
-  mov eax,[r14]
+  cmp byte [cursor_style],0
+  jne .flush                    ; the text stays visible around these
+  mov eax,[r14+r12*CELL_BYTES+Cell.codepoint]
   test eax,eax
   jz .flush
-  mov [cursor_glyph],eax
-  mov edi,0
-  call ensure_color
-  mov rdi,[draw]
-  mov rsi,rax
-  mov rdx,[font]
-  mov ecx,[cursor_x]
-  imul ecx,[cell_w]
-  add ecx,PAD
-  mov r8d,[cursor_y]
-  imul r8d,[cell_h]
-  add r8d,[ascent]
-  add r8d,PAD
-  lea r9,[cursor_glyph]
-  mov [stack_save],rsp
-  and rsp,-16
-  sub rsp,16
-  mov qword [rsp],1
-  call XftDrawString32
-  mov rsp,[stack_save]
+  cmp dword [r14+r12*CELL_BYTES+Cell.style],0
+  jl .flush                     ; concealed
+  xor ebx,ebx
+  cmp eax,128
+  jb .cursor_ascii
+  call draw_unicode_cell
+  jmp .flush
+.cursor_ascii:
+  mov edi,[r14+r12*CELL_BYTES+Cell.style]
+  call select_font
+  mov [unicode_font_tmp],rax
+  lea rdi,[r14+r12*CELL_BYTES+Cell.codepoint]
+  mov esi,r12d
+  imul esi,[cell_w]
+  add esi,PAD
+  call draw_rune_glyph
 .flush:
   ; Clip Unicode glyph overspill along window margins with one batched
   ; XRender fill instead of up to four separate XftDrawRect requests.
@@ -4537,6 +4763,207 @@ render:
   pop rbx
   ret
 
+; rdi = XftFont*; eax = 1 if it has every character of the current rune.
+font_has_rune:
+  push rbx
+  push r13
+  mov r13,rdi
+  xor ebx,ebx
+.loop:
+  mov rdi,[dpy]
+  mov rsi,r13
+  mov rax,[rune_ptr]
+  mov edx,[rax+rbx*4]
+  ccall XftCharExists
+  test eax,eax
+  jz .done
+  inc ebx
+  cmp ebx,[rune_len]
+  jb .loop
+  mov eax,1
+.done:
+  pop r13
+  pop rbx
+  ret
+
+; rdi=text, esi=x: draw one glyph of the current rune in color ebx.
+draw_rune_glyph:
+  mov r9,rdi
+  push rsi
+  push r9
+  mov edi,ebx
+  call ensure_color
+  pop r9
+  pop rcx
+  mov rdi,[draw]
+  mov rsi,rax
+  mov rdx,[unicode_font_tmp]
+  mov r8d,[paint_y]
+  add r8d,[ascent]
+  mov [stack_save],rsp
+  and rsp,-16
+  sub rsp,16
+  mov qword [rsp],1
+  call XftDrawString32
+  mov rsp,[stack_save]
+  ret
+
+; Draw the non-ASCII rune in cell r14[r12] on row paint_y, color index ebx.
+draw_unicode_cell:
+  lea rax,[r14+r12*CELL_BYTES+Cell.codepoint]
+  mov ecx,1
+  mov edi,[rax]
+  test edi,edi
+  jns .located
+  and edi,7fffffffh
+  shl rdi,5
+  lea rax,[clusters+rdi]
+  mov ecx,[rax]
+  add rax,4
+  mov edi,[rax]
+.located:
+  mov [rune_ptr],rax
+  mov [rune_len],ecx
+  call draw_graphics
+  test eax,eax
+  jnz .return
+  mov edi,[r14+r12*CELL_BYTES+Cell.style]
+  call select_font
+  mov [unicode_font_tmp],rax
+  mov rdi,rax
+  call font_has_rune
+  ; Search our small fallback-font cache before asking Fontconfig to resolve
+  ; this rune. Monospace fonts often omit U+2800 braille, for example, even
+  ; though another installed font contains it.
+  test eax,eax
+  jnz .font_ready
+  xor r15d,r15d
+.cached:
+  cmp r15d,16
+  jge .open
+  mov rdi,[fallback_fonts+r15*8]
+  test rdi,rdi
+  jz .open
+  call font_has_rune
+  test eax,eax
+  jnz .cache_hit
+  inc r15d
+  jmp .cached
+.cache_hit:
+  mov rax,[fallback_fonts+r15*8]
+  mov [unicode_font_tmp],rax
+  jmp .font_ready
+.open:
+  ; A charset-constrained font pattern asks Fontconfig for a real glyph,
+  ; rather than picking an unrelated language-specific fallback font.
+  mov rax,[rune_ptr]
+  mov ecx,[rax]
+  mov r8d,ecx
+  cmp dword [rune_len],1
+  je .pattern
+  mov r8d,[rax+4]
+.pattern:
+  lea rdi,[fallback_pattern]
+  mov esi,96
+  lea rdx,[fallback_format]
+  xor eax,eax
+  ccall snprintf
+  mov rdi,[dpy]
+  mov esi,[screen]
+  lea rdx,[fallback_pattern]
+  ccall XftFontOpenName
+  test rax,rax
+  jz .font_ready
+  mov [unicode_font_tmp],rax
+  ; Round-robin bounded cache. Dropped fonts can no longer be referenced by
+  ; any queued Xft drawing operation (XftDrawString32 is synchronous).
+  mov r15d,[fallback_next]
+  mov rdx,[fallback_fonts+r15*8]
+  test rdx,rdx
+  jz .keep
+  mov rdi,[dpy]
+  mov rsi,rdx
+  ccall XftFontClose
+.keep:
+  mov rax,[unicode_font_tmp]
+  mov [fallback_fonts+r15*8],rax
+  inc r15d
+  and r15d,15
+  mov [fallback_next],r15d
+.font_ready:
+  ; Restrict ink to the rune's allotted one or two terminal cells.
+  ; Fallback fonts have different advances, especially for symbol glyphs.
+  mov eax,r12d
+  imul eax,[cell_w]
+  add eax,PAD
+  mov [rune_x],eax
+  mov word [glyph_clip+XRectangle.x],ax
+  mov eax,[paint_y]
+  mov word [glyph_clip+XRectangle.y],ax
+  mov edx,r12d
+  call cell_width
+  mov word [glyph_clip+XRectangle.width],ax
+  mov eax,[cell_h]
+  mov word [glyph_clip+XRectangle.height],ax
+  mov rdi,[draw]
+  xor esi,esi
+  xor edx,edx
+  lea rcx,[glyph_clip]
+  mov r8d,1
+  ccall XftDrawSetClipRectangles
+  mov rdi,[rune_ptr]
+  mov esi,[rune_x]
+  call draw_rune_glyph
+  mov r15d,1
+.marks:
+  cmp r15d,[rune_len]
+  jae .drawn
+  mov rdi,[dpy]
+  mov rsi,[unicode_font_tmp]
+  mov rax,[rune_ptr]
+  mov edx,[rax+r15*4]
+  ccall XftCharExists
+  test eax,eax
+  jz .next_mark               ; no tofu box over a readable base character
+  mov rdi,[dpy]
+  mov rsi,[unicode_font_tmp]
+  mov rax,[rune_ptr]
+  lea rdx,[rax+r15*4]
+  mov ecx,1
+  lea r8,[mark_metrics]
+  ccall XftTextExtents32
+  mov rax,[rune_ptr]
+  lea rdi,[rax+r15*4]
+  mov esi,[rune_x]
+  ; Zero-advance marks are designed to be drawn after their base.
+  cmp word [mark_metrics+XGlyphInfo.xOff],0
+  jne .place_mark
+  movzx eax,word [glyph_clip+XRectangle.width]
+  add esi,eax
+.place_mark:
+  call draw_rune_glyph
+.next_mark:
+  inc r15d
+  jmp .marks
+.drawn:
+  mov rdi,[draw]
+  xor esi,esi
+  ccall XftDrawSetClip
+.return:
+  ret
+
+; edx=column in row r14; eax = pixel width of the character there.
+cell_width:
+  mov eax,[cell_w]
+  inc edx
+  cmp edx,[cols]
+  jge .done
+  test dword [r14+rdx*CELL_BYTES+Cell.style],STYLE_WIDE_TRAIL
+  jz .done
+  add eax,eax
+.done:
+  ret
+
 ; A moved cursor changes the overlay without changing cell bytes.
 force_row:
   push rax
@@ -4587,6 +5014,21 @@ drain_x_events:
   lea rsi,[event]
   ccall XNextEvent
   mov eax,dword [event]
+  cmp eax,KeyPress
+  jne .input_method
+  cmp byte [xim_tried],0
+  jne .input_method
+  call open_input_method
+.input_method:
+  cmp qword [xic],0
+  je .unfiltered
+  lea rdi,[event]
+  xor esi,esi
+  ccall XFilterEvent
+  test eax,eax
+  jnz .loop                    ; consumed by a dead key or input method
+.unfiltered:
+  mov eax,dword [event]
   cmp eax,GenericEvent
   jne .not_present_generic
   cmp byte [present_available],0
@@ -4630,6 +5072,10 @@ drain_x_events:
   je .client
   cmp eax,MappingNotify
   je .mapping
+  cmp eax,FocusIn
+  je .focus
+  cmp eax,FocusOut
+  je .focus
   jmp .loop
 .randr_change:
   or byte [refresh_pending],2
@@ -4661,6 +5107,9 @@ drain_x_events:
   jmp .loop
 .selection_notify:
   call handle_selection_notify
+  jmp .loop
+.focus:
+  call handle_focus
   jmp .loop
 .mapping:
   lea rdi,[event]
@@ -4820,6 +5269,7 @@ apply_resize:
   mov word [winsize+WinSize.rows],ax
   mov eax,[cols]
   mov word [winsize+WinSize.cols],ax
+  call winsize_pixels
   mov edi,[ptyfd]
   mov esi,TIOCSWINSZ
   lea rdx,[winsize]
@@ -5128,285 +5578,46 @@ key_escape:
 .write:
   jmp pty_write
 
-; XLookupString yields Latin-1, and nothing for Unicode keysyms; the PTY
-; expects UTF-8. ebx = byte count in keybuf, updated on return.
-key_text_utf8:
-  cmp ebx,1
-  jg .done
-  je .latin1
-  mov edi,dword [keysym]
-  sub edi,1000100h              ; keysym = 01000000h + codepoint (>= 100h)
-  cmp edi,10ffffh-100h
-  ja .done
-  add edi,100h
-  jmp .encode
-.latin1:
-  movzx edi,byte [keybuf]
-  cmp edi,80h
-  jb .done
-.encode:
-  push r15
-  lea r15,[keybuf]
-  call utf8_append
-  lea rax,[keybuf]
-  sub r15,rax
-  mov ebx,r15d
-  pop r15
-.done:
-  ret
-
-handle_key:
-  lea rdi,[event]
-  lea rsi,[keybuf]
-  mov edx,128
-  lea rcx,[keysym]
-  xor r8d,r8d
-  ccall XLookupString
-  mov ebx,eax
-  mov eax,dword [event+XKey.state]
-  mov [key_state],eax
-  ; Ctrl+Shift+C/V: primary selection to clipboard/paste.
-  and eax,ShiftMask+ControlMask
-  cmp eax,ShiftMask+ControlMask
-  jne .normal
-  mov eax,dword [keysym]
-  and eax,0ffffffdfh            ; fold case only: FF56h (Page Down) is not 'V'
-  cmp eax,'C'
-  je .copy
-  cmp eax,'V'
-  je .paste
-.normal:
-  mov eax,dword [keysym]
-  cmp eax,XK_Page_Up
-  je .pageup
-  cmp eax,XK_Page_Down
-  je .pagedown
-  cmp eax,XK_Home
-  je .home
-  cmp eax,XK_End
-  je .end
-  cmp eax,XK_Left
-  je .left
-  cmp eax,XK_Up
-  je .up
-  cmp eax,XK_Right
-  je .right
-  cmp eax,XK_Down
-  je .down
-  cmp eax,XK_Delete
-  je .delete
-  cmp eax,XK_Insert
-  je .insert
-  cmp eax,XK_BackSpace
-  je .backspace
-  cmp eax,XK_Return
-  je .return
-  cmp eax,XK_Tab
-  je .tab
-  cmp eax,XK_Escape
-  je .esc
-  call key_text_utf8
-  cmp ebx,0
-  jle .done
-  test dword [key_state],Mod1Mask
-  jz .plain
-  mov byte [onechar],27
-  lea rsi,[onechar]
-  mov edx,1
-  call key_escape
-.plain:
-  lea rsi,[keybuf]
-  mov edx,ebx
-  jmp key_escape
-.copy:
-  call copy_clipboard
-  ret
-.paste:
-  call request_paste
-  ret
- .pageup:
-  ; Ordinary PgUp/PgDn navigate main-buffer history. Ctrl+PgUp/PgDn
-  ; still go to the application, as do unmodified keys in alternate screen.
-  cmp byte [altscreen],0
-  jne .send_pageup
-  test dword [key_state],ControlMask
-  jnz .send_pageup
-  mov edi,[rows]
-  sub edi,2
-  call view_scroll
-  ret
-.send_pageup:
-  lea rsi,[seq_pageup]
-  mov edx,seq_pageup_len
-  jmp key_escape
- .pagedown:
-  cmp byte [altscreen],0
-  jne .send_pagedown
-  test dword [key_state],ControlMask
-  jnz .send_pagedown
-  mov edi,[rows]
-  neg edi
-  add edi,2
-  call view_scroll
-  ret
-.send_pagedown:
-  lea rsi,[seq_pagedown]
-  mov edx,seq_pagedown_len
-  jmp key_escape
-.home:
-  test dword [key_state],ShiftMask
-  jz .send_home
-  mov edi,[histcount]
-  call view_scroll
-  ret
-.send_home:
-  lea rsi,[seq_home]
-  jmp .arrow                  ; same DECCKM and modifier rules as arrows
-.end:
-  test dword [key_state],ShiftMask
-  jz .send_end
-  mov edi,-1000000
-  call view_scroll
-  ret
-.send_end:
-  lea rsi,[seq_end]
-  jmp .arrow
-.left:
-  lea rsi,[seq_left]
-  jmp .arrow
-.up:
-  lea rsi,[seq_up]
-  jmp .arrow
-.right:
-  lea rsi,[seq_right]
-  jmp .arrow
-.down:
-  lea rsi,[seq_down]
-.arrow:
-  ; xterm modifier encoding: ESC [ 1 ; (1+Shift+2*Alt+4*Ctrl) A/B/C/D.
-  ; In particular, Ctrl+Left/Right must reach the shell as CSI 1;5D/C
-  ; so readline and other line editors can move by words. Modified keys
-  ; always use CSI, even when DECCKM application cursor mode is active.
-  mov eax,[key_state]
-  and eax,ShiftMask+Mod1Mask+ControlMask
-  jz .unmodified_arrow
-  mov ecx,1
-  test eax,ShiftMask
-  jz .no_shift
-  inc ecx
-.no_shift:
-  test eax,Mod1Mask
-  jz .no_alt
-  add ecx,2
-.no_alt:
-  test eax,ControlMask
-  jz .encode_modifier
-  add ecx,4
-.encode_modifier:
-  add ecx,'0'                   ; modifier parameter is a single digit 2..8
-  mov byte [arrow_buf],27
-  mov byte [arrow_buf+1],'['
-  mov byte [arrow_buf+2],'1'
-  mov byte [arrow_buf+3],';'
-  mov [arrow_buf+4],cl
-  mov al,[rsi+2]
-  mov [arrow_buf+5],al
-  lea rsi,[arrow_buf]
-  mov edx,6
-  jmp key_escape
-.unmodified_arrow:
-  cmp byte [app_cursor],0
-  je .normal_arrow
-  ; Convert ESC [ A to ESC O A without rewriting the constants.
-  mov byte [arrow_buf],27
-  mov byte [arrow_buf+1],'O'
-  mov al,[rsi+2]
-  mov [arrow_buf+2],al
-  lea rsi,[arrow_buf]
-.normal_arrow:
-  mov edx,seq_up_len
-  jmp key_escape
-.delete:
-  lea rsi,[seq_delete]
-  mov edx,seq_delete_len
-  jmp key_escape
-.insert:
-  lea rsi,[seq_insert]
-  mov edx,seq_insert_len
-  jmp key_escape
-.backspace:
-  mov byte [onechar],127
-  lea rsi,[onechar]
-  mov edx,1
-  jmp key_escape
-.return:
-  mov byte [onechar],13
-  lea rsi,[onechar]
-  mov edx,1
-  jmp key_escape
-.tab:
-  mov byte [onechar],9
-  lea rsi,[onechar]
-  mov edx,1
-  jmp key_escape
-.esc:
-  mov byte [onechar],27
-  lea rsi,[onechar]
-  mov edx,1
-  jmp key_escape
-.done:
-  ret
-
 ; Mouse wheel scrolling and basic X10/SGR mouse reporting.
 handle_button_press:
   mov eax,dword [event+XButton.button]         ; XButtonEvent button number
-  cmp eax,4
-  jne .not_up
   cmp byte [mouse_mode],0
-  je .wheel_up
+  je .local
   test dword [event+XButton.state],ShiftMask
-  jnz .wheel_up
-  mov edi,64
-  mov esi,'M'
-  jmp mouse_report
-.wheel_up:
-  mov edi,3
-  jmp view_scroll
-.not_up:
-  cmp eax,5
-  jne .not_down
-  cmp byte [mouse_mode],0
-  je .wheel_down
-  test dword [event+XButton.state],ShiftMask
-  jnz .wheel_down
-  mov edi,65
-  mov esi,'M'
-  jmp mouse_report
-.wheel_down:
-  mov edi,-3
-  jmp view_scroll
-.not_down:
-  cmp byte [mouse_mode],0
-  je .normal_mouse
-  test dword [event+XButton.state],ShiftMask
-  jnz .normal_mouse
-  cmp eax,1
-  jne .app_middle
-  xor edi,edi
-  mov esi,'M'
-  jmp mouse_report
-.app_middle:
-  cmp eax,2
-  jne .app_right
-  mov edi,1
-  mov esi,'M'
-  jmp mouse_report
-.app_right:
+  jnz .local
+  lea edi,[rax-1]               ; buttons 1-3 are 0-2
   cmp eax,3
-  jne .done
-  mov edi,2
+  jbe .report
+  lea edi,[rax+60]              ; wheel up, down, left, right are 64-67
+  cmp eax,7
+  ja .done
+.report:
   mov esi,'M'
   jmp mouse_report
+.local:
+  mov edi,3
+  cmp eax,4
+  je .wheel
+  neg edi
+  cmp eax,5
+  jne .normal_mouse
+.wheel:
+  cmp byte [altscreen],0
+  je view_scroll
+  cmp byte [alt_scroll_off],0
+  jne .done
+  ; Pagers and man have no scrollback here: the wheel acts as arrow keys.
+  lea rsi,[wheel_up_keys]
+  test edi,edi
+  jns .wheel_keys
+  lea rsi,[wheel_down_keys]
+.wheel_keys:
+  cmp byte [app_cursor],0
+  je .wheel_send
+  add rsi,9
+.wheel_send:
+  mov edx,9
+  jmp pty_write
 .normal_mouse:
   cmp eax,1
   jne .middle
@@ -5458,23 +5669,34 @@ handle_button_release:
   ret
 
 handle_motion:
-  test dword [event+XMotion.state],Button1Mask
-  jz .done
   cmp byte [selecting],0
   jne .normal_motion
-  cmp byte [mouse_mode],0
-  je .normal_motion
-  test dword [event+XMotion.state],ShiftMask
-  jnz .normal_motion
   cmp byte [mouse_mode],2
+  jb .done
+  mov eax,dword [event+XMotion.state]
+  test eax,ShiftMask
+  jnz .done
+  mov edi,32
+  test eax,Button1Mask
+  jnz .moved
+  inc edi
+  test eax,Button2Mask
+  jnz .moved
+  inc edi
+  test eax,Button3Mask
+  jnz .moved
+  inc edi                     ; no button: only mode 1003 wants it
+  cmp byte [mouse_mode],3
   jne .done
+.moved:
+  push rdi
   call mouse_cell             ; report cell changes, not every pixel
+  pop rdi
   cmp edx,[mouse_col_tmp]
   jne .drag
   cmp ecx,[mouse_row_tmp]
   je .done
 .drag:
-  mov edi,32
   mov esi,'M'
   jmp mouse_report
 .normal_motion:
@@ -5515,6 +5737,15 @@ update_selection_active:
 mouse_report:
   push rbx
   push r15
+  mov eax,dword [event+XButton.state]
+  test eax,Mod1Mask
+  jz .no_alt
+  or edi,8
+.no_alt:
+  test eax,ControlMask
+  jz .no_ctrl
+  or edi,16
+.no_ctrl:
   mov [mouse_button_tmp],edi
   mov [mouse_suffix_tmp],sil
   call mouse_cell
@@ -5694,10 +5925,10 @@ copy_selection:
 .characters:
   cmp r12d,ebx
   jg .nextline
-  ; Reserve 4 bytes for any UTF-8 rune, plus 1 for a row separator.
+  ; Reserve 28 bytes for a full cluster, plus 1 for a row separator.
   ; Selections spanning thousands of scrollback lines used to overwrite
   ; clip_buffer, adjacent state, and the alternate-screen buffer.
-  lea rax,[clip_buffer+CLIPCAP-5]
+  lea rax,[clip_buffer+CLIPCAP-29]
   cmp r15,rax
   jae .finish
   mov edi,[r14+r12*CELL_BYTES+Cell.codepoint]
@@ -5707,7 +5938,21 @@ copy_selection:
   jnz .skip_codepoint
   mov edi,' '                 ; a gap left by a tab or cursor movement
 .append:
+  test edi,edi
+  js .cluster
   call utf8_append
+  jmp .skip_codepoint
+.cluster:
+  and edi,7fffffffh
+  shl rdi,5
+  lea rsi,[clusters+rdi]
+  mov ecx,[rsi]
+.cluster_loop:
+  add rsi,4
+  mov edi,[rsi]
+  call utf8_append
+  dec ecx
+  jnz .cluster_loop
 .skip_codepoint:
   inc r12d
   jmp .characters
@@ -5722,7 +5967,7 @@ copy_selection:
   cmp byte [row_wrap+rax],0
   jne .next_selected_row
 .separator:
-  lea rax,[clip_buffer+CLIPCAP-5]
+  lea rax,[clip_buffer+CLIPCAP-29]
   cmp r15,rax
   jae .finish
   mov byte [r15],10
@@ -5742,6 +5987,14 @@ copy_clipboard:
   cmp byte [selection_active],0
   je .done
   call copy_selection
+  mov rcx,qword [event+XKey.time]
+  call publish_clipboard
+.done:
+  ret
+
+; Own CLIPBOARD with the text in clip_buffer; rcx = X11 timestamp.
+publish_clipboard:
+  push rcx
   lea rdi,[clipboard_buffer]
   lea rsi,[clip_buffer]
   mov edx,[clip_len]
@@ -5750,10 +6003,8 @@ copy_clipboard:
   mov rdi,[dpy]
   mov rsi,[clipboard]
   mov rdx,[win]
-  mov r8,qword [event+XKey.time]
-  mov rcx,r8
+  pop rcx
   ccall XSetSelectionOwner
-.done:
   ret
 
 ; edi = Unicode codepoint; append to clip_buffer through r15.
@@ -6090,7 +6341,7 @@ section '.data' writeable
   font_bold_spec db 'monospace:pixelsize=15:antialias=true:weight=bold',0
   font_italic_spec db 'monospace:pixelsize=15:antialias=true:slant=italic',0
   font_bolditalic_spec db 'monospace:pixelsize=15:antialias=true:weight=bold:slant=italic',0
-  fallback_format db 'monospace:charset=%x:pixelsize=15:antialias=true',0
+  fallback_format db 'monospace:charset=%x %x:pixelsize=15:antialias=true',0
   empty db 0
   locale_utf8 db 'C.UTF-8',0
   error_x db 'fasterm: cannot connect to X server (DISPLAY)',10,0
@@ -6135,26 +6386,57 @@ section '.data' writeable
          dd 0x3c75cc,0xac62c0,0x32a3a3,0xc4c6ca
          dd 0x595b64,0xff6b6b,0x63d88e,0xffd766
          dd 0x7ea8ff,0xe89aee,0x73d5e6,0xffffff
-  seq_up db 27,'[A'
-  seq_up_len = $ - seq_up
-  seq_down db 27,'[B'
-  seq_down_len = $ - seq_down
-  seq_right db 27,'[C'
-  seq_right_len = $ - seq_right
-  seq_left db 27,'[D'
-  seq_left_len = $ - seq_left
-  seq_home db 27,'[H'
-  seq_home_len = $ - seq_home
-  seq_end db 27,'[F'
-  seq_end_len = $ - seq_end
-  seq_pageup db 27,'[5~'
-  seq_pageup_len = $ - seq_pageup
-  seq_pagedown db 27,'[6~'
-  seq_pagedown_len = $ - seq_pagedown
-  seq_insert db 27,'[2~'
-  seq_insert_len = $ - seq_insert
-  seq_delete db 27,'[3~'
-  seq_delete_len = $ - seq_delete
+  seq_backtab db 27,'[Z'
+  seq_backtab_len = $ - seq_backtab
+  seq_focus_in db 27,'[I'
+  seq_focus_out db 27,'[O'
+  wheel_up_keys db 27,'[A',27,'[A',27,'[A',27,'OA',27,'OA',27,'OA'
+  wheel_down_keys db 27,'[B',27,'[B',27,'[B',27,'OB',27,'OB',27,'OB'
+  im_none db '@im=none',0
+  im_destroy_name db 'destroyCallback',0
+  ic_style_name db 'inputStyle',0
+  ic_client_name db 'clientWindow',0
+  ic_focus_name db 'focusWindow',0
+  align 8
+  im_destroy_callback dq 0,input_method_destroyed
+  ; mode number, value meaning "set", address of its state
+  macro mode_entry number,value,state {
+    dd number
+    db value,0,0,0
+    dq state
+  }
+  mode_table:
+  mode_entry 1,1,app_cursor
+  mode_entry 7,1,wrap_enable
+  mode_entry 25,1,cursor_show
+  mode_entry 47,1,altscreen
+  mode_entry 1000,1,mouse_mode
+  mode_entry 1002,2,mouse_mode
+  mode_entry 1003,3,mouse_mode
+  mode_entry 1004,1,focus_mode
+  mode_entry 1006,1,mouse_sgr
+  mode_entry 1007,0,alt_scroll_off
+  mode_entry 1047,1,altscreen
+  mode_entry 1049,1,altscreen
+  mode_entry 2004,1,bracketed
+  mode_entry 2026,1,sync_mode
+  dd 0
+  ; keysym, CSI parameter, final byte
+  key_table:
+  macro key_entry [keysym,number,final] {
+    dw keysym
+    db number,final
+  }
+  key_entry XK_Up,1,'A', XK_Down,1,'B', XK_Right,1,'C', XK_Left,1,'D',\
+            XK_Home,1,'H', XK_End,1,'F', XK_Insert,2,'~', XK_Delete,3,'~',\
+            XK_Page_Up,5,'~', XK_Page_Down,6,'~',\
+            XK_KP_Up,1,'A', XK_KP_Down,1,'B', XK_KP_Right,1,'C', XK_KP_Left,1,'D',\
+            XK_KP_Home,1,'H', XK_KP_End,1,'F', XK_KP_Insert,2,'~', XK_KP_Delete,3,'~',\
+            XK_KP_Page_Up,5,'~', XK_KP_Page_Down,6,'~',\
+            XK_F1,1,'P', XK_F1+1,1,'Q', XK_F1+2,1,'R', XK_F1+3,1,'S',\
+            XK_F1+4,15,'~', XK_F1+5,17,'~', XK_F1+6,18,'~', XK_F1+7,19,'~',\
+            XK_F1+8,20,'~', XK_F1+9,21,'~', XK_F1+10,23,'~', XK_F1+11,24,'~'
+  dw 0
   bracket_start db 27,'[200~'
   bracket_start_len = $ - bracket_start
   bracket_end db 27,'[201~'
@@ -6163,8 +6445,12 @@ section '.data' writeable
   error_pty_queue db 'fasterm: cannot queue PTY input',10,0
   status_ok db 27,'[0n'
   status_ok_len = $ - status_ok
-  device_id db 27,'[?6c'
+  device_id db 27,'[?62;22;52c'            ; VT220 level, ANSI color, OSC 52
   device_id_len = $ - device_id
+  device_id2 db 27,'[>1;400;0c'
+  device_id2_len = $ - device_id2
+  version_reply db 27,'P>|fasterm',27,'\'
+  version_reply_len = $ - version_reply
   gfx_box_segments db 3,3,12,12,0,0,0,0,0,0,0,0,10,10,10,10
   db 9,9,9,9,6,6,6,6,5,5,5,5,14,14,14,14
   db 14,14,14,14,13,13,13,13,13,13,13,13,11,11,11,11
@@ -6352,6 +6638,34 @@ section '.bss' writeable align 4096
   csi_separator rb 16
   csi_colon_used rb 1
   csi_overflow rb 1
+  csi_inter rb 1
+  cursor_style rb 1
+  focus_mode rb 1
+  alt_scroll_off rb 1
+  sync_mode rb 1
+  sync_deadline rq 1
+  kitty_state rb 16            ; stack index, then flags per level
+  kitty_other rb 16            ; the inactive screen's stack
+  xim rq 1
+  xic rq 1
+  xim_tried rb 1
+  key_status rd 1
+  key_mods rd 1
+  key_out rb 136
+  last_rune rd 1
+  saved_attr rd 1
+  saved_graphics rb 1
+  main_saved_attr rd 1
+  main_saved_graphics rb 1
+  rune_ptr rq 1
+  rune_len rd 1
+  rune_x rd 1
+  mark_metrics rb XGLYPHINFO_BYTES
+  line_style rd 1
+  line_y rd 1
+  cluster_count rd 1
+  cluster_new rd 8
+  tab_stops rb MAXCOL
   osc_ignore rb 1
   osc_len rd 1
   erase_first rd 1
@@ -6422,19 +6736,16 @@ section '.bss' writeable align 4096
   csi_ignore rb 1
   wrap_next rb 1
   dec_graphics rb 1
-  onechar rb 1
-  arrow_buf rb 6
-  cursor_glyph rd 1
   keybuf rb 128
   mouse_buffer rb 64
   winsize rb WINSIZE_BYTES
   pollfds rb 2*POLLFD_BYTES
   event rb XEVENT_BYTES
   render_color rb XRENDERCOLOR_BYTES
-  color_ready rb PALETTE_CAP
+  color_ready rb PALETTE_CAP*2
   rgb_values rd PALETTE_CAP
   align 16
-  colormap_xft rb PALETTE_CAP*XFTCOLOR_BYTES
+  colormap_xft rb PALETTE_CAP*2*XFTCOLOR_BYTES
   dirty rb MAXROW
   paint_valid rb MAXROW
   paint_full_frame rb 1
@@ -6445,12 +6756,13 @@ section '.bss' writeable align 4096
   align 16
   paint_snapshot rb MAXROW*ROWB
   glyphs rd MAXCOL
-  osc_buffer rb 512
+  osc_buffer rb OSC_CAP+4
   reply_buf rb 64
   iobuf rb PTY_READ_BYTES
   clipboard_buffer rb CLIPCAP
   clip_buffer rb CLIPCAP
   row_wrap rb RING
+  clusters rb MAXCLUSTER*32
   reflow_wrap rb RING
   reflow_buffer rb RING*ROWB
   align 4096

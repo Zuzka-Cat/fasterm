@@ -225,7 +225,7 @@ def keys(t):
     send_key(t.d, t.win, 0xff50)
     expect(t.input(), b'\x1bOH')
     send_key(t.d, t.win, 0xff56, CTRL_SHIFT)
-    expect(t.input(), b'\x1b[6~')
+    expect(t.input(), b'\x1b[6;6~')
     for sym, want in ((0xe9, 'é'), (0x1000119, 'ę')):
         code = x.XKeysymToKeycode(t.d, 0xffc9)     # borrow F12
         code = code or keys.code
