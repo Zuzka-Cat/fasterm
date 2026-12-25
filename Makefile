@@ -2,6 +2,7 @@
 # `make` builds only the terminal, static launcher, and resident hotkey client.
 
 FASM    ?= fasm
+FASMFLAGS ?= -m 65536
 CC      ?= cc
 LD      ?= ld
 INSTALL ?= install
@@ -25,7 +26,7 @@ FASM_INCLUDES := $(wildcard include/*.inc)
 all: $(PROGRAMS)
 
 %.o: %.asm $(FASM_INCLUDES)
-	$(FASM) $< $@
+	$(FASM) $(FASMFLAGS) $< $@
 
 fasterm: fasterm.o
 	$(CC) $(TERM_LDFLAGS) -s -o $@ $< $(TERM_LIBS)

@@ -6,3 +6,4 @@ fasterm-hotkey
 fasterm-hotkey-compat
 fasterm-compat
 fasterm-compat-lld
+/.local-build/

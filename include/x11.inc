@@ -9,6 +9,7 @@ MotionNotify = 6
 Expose = 12
 DestroyNotify = 17
 ConfigureNotify = 22
+PropertyNotify = 28
 SelectionRequest = 30
 SelectionNotify = 31
 ClientMessage = 33
@@ -17,6 +18,7 @@ ButtonPressMask = 4
 ButtonReleaseMask = 8
 PointerMotionMask = 64
 ExposureMask = 32768
+PropertyChangeMask = 4194304
 StructureNotifyMask = 131072
 ShiftMask = 1
 LockMask = 2
@@ -78,6 +80,17 @@ struc x_configure_event {
 }
 virtual at 0
   XConfigure x_configure_event
+end virtual
+
+struc x_window_attributes {
+  rb 8
+  .width  rd 1
+  .height rd 1
+  rb 120                    ; remaining LP64 fields through Screen *
+}
+virtual at 0
+  XWindowAttributes x_window_attributes
+  XWINDOWATTR_BYTES = $
 end virtual
 
 struc x_client_message {
@@ -181,6 +194,10 @@ if XConfigure.width <> 56 | XMotion.x <> 64 | XClientMessage.data_l0 <> 56
 end if
 if XSelectionRequest.time <> 72 | XSelectionNotify.property <> 56
   display 'Xlib selection event ABI layout changed',13,10
+  err
+end if
+if XWINDOWATTR_BYTES <> 136 | XWindowAttributes.width <> 8 | XWindowAttributes.height <> 12
+  display 'Xlib window attributes ABI layout changed',13,10
   err
 end if
 if XGLYPHINFO_BYTES <> 12 | XRECTANGLE_BYTES <> 8 | XRENDERCOLOR_BYTES <> 8 | XFTCOLOR_BYTES <> 16

@@ -3,7 +3,7 @@
 ; Build: make (FASM source, linked with X11/Xft/XRender/XRandR libraries)
 ;
 ; Deliberate hot-path design:
-;   8 bytes/cell, 256-cell stride, 2048-line ring, O(1) full-screen scroll.
+;   8 bytes/cell, 512-cell stride, 2048-line ring, O(1) full-screen scroll.
 ;   SSE4.1 ASCII writer, dirty-row drawing, nonblocking PTY batching.
 ;
 format ELF64
@@ -25,6 +25,7 @@ extrn XMapWindow
 extrn XStoreName
 extrn XInternAtom
 extrn XSetWMProtocols
+extrn XGetWindowAttributes
 extrn XNextEvent
 extrn XPending
 extrn XConnectionNumber
@@ -88,6 +89,7 @@ extrn XftDrawSetClip
 extrn XftTextExtents32
 extrn XSetSelectionOwner
 extrn XConvertSelection
+extrn XDeleteProperty
 extrn XGetWindowProperty
 extrn XChangeProperty
 extrn XSendEvent
@@ -123,19 +125,19 @@ extrn usleep
 ; Style: fg index bits 0..11, bg index bits 12..23, and bold, inverse,
 ; underline and wide-cell flags in bits 24..27; italic uses bit 28. The palette keeps the 256
 ; xterm entries alongside up to 3840 exact RGB colors per terminal session.
-MAXCOL = 256
-MAXROW = 128
+MAXCOL = 512
+MAXROW = 256
 DEFAULT_COLS = 80
 DEFAULT_ROWS = 24
-RBITS  = 11
-COLBITS = 8                  ; 256 columns per stored row
+RBITS  = 12
+COLBITS = 9                  ; 512 columns per stored row
 RING   = 2048
 RMASK  = RING-1
-ROWB   = MAXCOL*CELL_BYTES  ; 2048 bytes per row; ring stride is fixed
+ROWB   = MAXCOL*CELL_BYTES  ; 4096 bytes per row; ring stride is fixed
 PTY_READ_BYTES = 32768        ; independent of preconnected packet capacity
 CLIPCAP = 131584          ; X11 selection transfer bound; avoid XChangeProperty BadLength
 PAD    = 3
-if ROWB <> 2048 | MAXCOL <> (1 shl COLBITS)
+if ROWB <> (1 shl RBITS) | MAXCOL <> (1 shl COLBITS)
   display 'Terminal ring and selection-address stride changed',13,10
   err
 end if
@@ -313,7 +315,7 @@ main:
 
   mov rdi,[dpy]
   mov rsi,[win]
-  mov edx,KeyPressMask+ButtonPressMask+ButtonReleaseMask+PointerMotionMask+ExposureMask+StructureNotifyMask
+  mov edx,KeyPressMask+ButtonPressMask+ButtonReleaseMask+PointerMotionMask+ExposureMask+StructureNotifyMask+PropertyChangeMask
   ccall XSelectInput
   ; Present is optional and dynamically loaded: no C implementation and
   ; no hard dependency on a new shared library. Without Present, draw
@@ -354,6 +356,12 @@ main:
   xor edx,edx
   ccall XInternAtom
   mov [targets_atom],rax
+
+  mov rdi,[dpy]
+  lea rsi,[incr_name]
+  xor edx,edx
+  ccall XInternAtom
+  mov [incr_atom],rax
 
   ; Prepare first ANSI palette entries lazily (default fg/bg need these).
   mov edi,0
@@ -1278,6 +1286,7 @@ visaddr:
 
 ; eax=row, wipes MAXCOL cells. zero cell means empty with default bg.
 clear_row:
+  call clear_row_wrap
   call rowaddr
   mov rdi,rax
   ; Erased cells retain the active background color (BCE).
@@ -1285,6 +1294,27 @@ clear_row:
   shl rax,32
   mov ecx,MAXCOL
   rep stosq
+  ret
+
+clear_row_wrap:
+  cmp byte [altscreen],0
+  jne .done
+  push rax
+  add eax,[head]
+  and eax,RMASK
+  mov byte [row_wrap+rax],0
+  pop rax
+.done:
+  ret
+
+mark_soft_wrap:
+  cmp byte [altscreen],0
+  jne .done
+  mov eax,[cursor_y]
+  add eax,[head]
+  and eax,RMASK
+  mov byte [row_wrap+rax],1
+.done:
   ret
 
 invalidate_all:
@@ -1452,6 +1482,7 @@ put_rune:
   mov byte [wrap_next],0
   cmp dword [wrap_enable],0
   je .no_wrap
+  call mark_soft_wrap
   mov dword [cursor_x],0
   call newline
 .no_wrap:
@@ -1459,6 +1490,7 @@ put_rune:
   sub eax,[glyph_width]
   cmp [cursor_x],eax
   jle .fits
+  call mark_soft_wrap
   mov dword [cursor_x],0
   call newline
 .fits:
@@ -1820,7 +1852,7 @@ process_byte:
   jne .done
   mov rdi,[dpy]
   mov rsi,[win]
-  lea rdx,[osc_buffer+2]
+  lea rdx,[title]
   ccall XStoreName
   ret
 .charset:
@@ -2844,6 +2876,11 @@ csi_mode:
   mov [mouse_mode],al
   mov al,[main_mouse_sgr]
   mov [mouse_sgr],al
+  mov eax,[rows]
+  dec eax
+  mov [bottom],eax
+  mov dword [top],0
+  call clamp_cursor
   ; Normal-screen contents never belonged to the alternate buffer;
   ; force every visible row to be repainted after the switch.
   call invalidate_all
@@ -3743,7 +3780,7 @@ render:
 .not_cursor_row:
   mov eax,r13d
   call visaddr
-  mov r14,rax                 ; 256 8-byte cells
+  mov r14,rax                 ; MAXCOL 8-byte cells
   mov eax,r13d
   imul eax,[cell_h]
   add eax,PAD
@@ -3820,7 +3857,7 @@ render:
   ; Compare selection's content-relative positions with this visible row.
   mov ebx,r13d
   sub ebx,[view]
-  shl ebx,8
+  shl ebx,COLBITS
   mov ecx,ebx
   add ecx,[cols]
   dec ecx
@@ -4370,6 +4407,8 @@ drain_x_events:
   je .selection_req
   cmp eax,SelectionNotify
   je .selection_notify
+  cmp eax,PropertyNotify
+  je .property_notify
   cmp eax,ClientMessage
   je .client
   jmp .loop
@@ -4398,6 +4437,9 @@ drain_x_events:
 .selection_req:
   call handle_selection_request
   jmp .loop
+.property_notify:
+  call handle_property_notify
+  jmp .loop
 .selection_notify:
   call handle_selection_notify
   jmp .loop
@@ -4408,22 +4450,79 @@ drain_x_events:
   mov edi,0
   ccall _exit
 .done:
+  call apply_pending_resize
   pop rbx
   ret
 
 handle_resize:
+  ; Synthetic WM notifications may carry only position, with zero/stale
+  ; dimensions. Query the final server geometry once the queue is drained.
+  mov byte [resize_pending],1
+  ret
+
+apply_pending_resize:
+  cmp byte [resize_pending],0
+  je .done
+  ; Readline/editor output already queued on the PTY describes the old
+  ; grid. Parsing it after changing cols interprets cursor moves and wraps
+  ; against the wrong dimensions and can split an unfinished input line.
+  push rbx
+  mov ebx,4
+.read_old_output:
+  mov edi,[ptyfd]
+  lea rsi,[iobuf]
+  mov edx,PTY_READ_BYTES
+  ccall read
+  test rax,rax
+  jle .apply
+  mov rdi,rax
+  lea rsi,[iobuf]
+  call feed_bytes
+  dec ebx
+  jnz .read_old_output
+  ; Bound this deferral so a continuously printing child cannot prevent
+  ; its window/PTY from ever growing. Interactive redraws drain at once.
+  inc byte [resize_drain_passes]
+  cmp byte [resize_drain_passes],8
+  jae .apply
+  pop rbx
+  ret
+.apply:
+  mov byte [resize_drain_passes],0
+  mov byte [resize_pending],0
+  mov rdi,[dpy]
+  mov rsi,[win]
+  lea rdx,[window_attributes]
+  ccall XGetWindowAttributes
+  test eax,eax
+  jz .queried
+  mov eax,dword [window_attributes+XWindowAttributes.width]
+  test eax,eax
+  jle .queried
+  mov [resize_width],eax
+  mov eax,dword [window_attributes+XWindowAttributes.height]
+  test eax,eax
+  jle .queried
+  mov [resize_height],eax
+  call apply_resize
+.queried:
+  pop rbx
+.done:
+  ret
+
+apply_resize:
   ; A move to another monitor may change refresh without changing size.
   or byte [refresh_pending],1
-  mov eax,dword [event+XConfigure.width]
+  mov eax,[resize_width]
   cmp eax,[width]
   jne .different
-  mov eax,dword [event+XConfigure.height]
+  mov eax,[resize_height]
   cmp eax,[height]
   je .end
 .different:
-  mov eax,dword [event+XConfigure.width]
+  mov eax,[resize_width]
   mov [width],eax
-  mov eax,dword [event+XConfigure.height]
+  mov eax,[resize_height]
   mov [height],eax
   ; The XPresent pixmap must match the window dimensions.
   call recreate_draw_target
@@ -4475,28 +4574,25 @@ handle_resize:
   mov [resize_old_cols],ecx
   mov [rows],eax
   mov [cols],ebx
+  call resize_main_buffer
   ; New rows are not necessarily blank: the ring may have wrapped many
   ; times and contain stale cells just beyond the previous screen bottom.
-  call resize_clear_exposed
   cmp byte [altscreen],0
   je .resized
-  ; Main-screen history persists while an editor owns the alternate
-  ; screen, so clear its newly revealed cells too before restoring it.
-  mov eax,[curattr]
-  mov [resize_saved_attr],eax
-  mov eax,[main_attr]
-  mov [curattr],eax
-  mov byte [altscreen],0
   call resize_clear_exposed
-  mov eax,[resize_saved_attr]
-  mov [curattr],eax
-  mov byte [altscreen],1
 .resized:
   mov ecx,[rows]
   dec ecx
   mov [bottom],ecx
   mov dword [top],0
+  mov al,[wrap_next]
+  mov [resize_wrap],al
   call clamp_cursor
+  cmp byte [altscreen],0
+  jne .cursor_clamped
+  mov al,[resize_wrap]
+  mov [wrap_next],al
+.cursor_clamped:
   mov eax,[rows]
   mov word [winsize+WinSize.rows],ax
   mov eax,[cols]
@@ -4511,6 +4607,237 @@ handle_resize:
   ; Sub-cell pixel resizes still expose or invalidate border pixels.
   call invalidate_all
 .end:
+  ret
+
+; Repack primary history by soft-wrapped logical lines. The scratch ring has
+; the same bounded capacity as history; overflowing it drops only oldest rows.
+; The alternate screen remains a fixed grid owned by the running application.
+resize_main_buffer:
+  push rbx
+  push r12
+  push r13
+  push r14
+  push r15
+  mov al,[wrap_next]
+  mov [resize_active_wrap],al
+  mov eax,[cursor_x]
+  mov [resize_active_x],eax
+  mov eax,[cursor_y]
+  mov [resize_active_y],eax
+  cmp byte [altscreen],0
+  je .primary
+  mov eax,[main_x]
+  mov [cursor_x],eax
+  mov eax,[main_y]
+  mov [cursor_y],eax
+.primary:
+  mov eax,[cursor_y]
+  add eax,[histcount]
+  mov [reflow_cursor_row],eax
+  mov eax,[cursor_x]
+  cmp byte [altscreen],0
+  jne .main_wrap
+  mov dl,[wrap_next]
+  jmp .wrap_ready
+.main_wrap:
+  mov dl,[main_wrap_next]
+.wrap_ready:
+  test dl,dl
+  jz .cursor_column
+  inc eax
+.cursor_column:
+  mov [reflow_cursor_col],eax
+  mov eax,[resize_old_rows]
+  dec eax
+  ; Ignore unused empty rows below the cursor, not historical blank lines.
+.find_last:
+  cmp eax,[cursor_y]
+  jle .last_found
+  mov edx,eax
+  add edx,[head]
+  and edx,RMASK
+  shl edx,RBITS
+  lea rsi,[history+rdx]
+  mov ecx,[resize_old_cols]
+.scan_last:
+  cmp dword [rsi],32
+  ja .last_found
+  add rsi,CELL_BYTES
+  loop .scan_last
+  dec eax
+  jmp .find_last
+.last_found:
+  add eax,[histcount]
+  mov [reflow_last],eax
+  lea rdi,[reflow_buffer]
+  xor eax,eax
+  mov ecx,RING*ROWB/8
+  rep stosq
+  lea rdi,[reflow_wrap]
+  mov ecx,RING
+  rep stosb
+  xor r12d,r12d             ; source chronological row
+  xor r13d,r13d             ; destination chronological row
+  xor r14d,r14d             ; destination column
+.source_row:
+  cmp r12d,[histcount]
+  jne .source_address
+  mov [reflow_new_head],r13d
+.source_address:
+  mov eax,[head]
+  sub eax,[histcount]
+  add eax,r12d
+  and eax,RMASK
+  movzx ebx,byte [row_wrap+rax]
+  shl eax,RBITS
+  lea r15,[history+rax]
+  mov r10d,[resize_old_cols]
+  test ebx,ebx
+  jnz .length_ready
+.trim:
+  test r10d,r10d
+  jz .length_ready
+  cmp dword [r15+r10*CELL_BYTES-CELL_BYTES],32
+  ja .length_ready
+  dec r10d
+  jmp .trim
+.length_ready:
+  cmp r12d,[reflow_cursor_row]
+  jne .copy_start
+  mov eax,[reflow_cursor_col]
+  cmp r10d,eax
+  cmovl r10d,eax
+.copy_start:
+  xor r9d,r9d
+.cell:
+  ; Map the cursor before the next character, including delayed wrap.
+  cmp r12d,[reflow_cursor_row]
+  jne .not_cursor
+  cmp r9d,[reflow_cursor_col]
+  jne .not_cursor
+  mov [reflow_new_y],r13d
+  mov [reflow_new_x],r14d
+.not_cursor:
+  cmp r9d,r10d
+  jae .row_end
+  cmp r14d,[cols]
+  jb .store
+  mov eax,r13d
+  and eax,RMASK
+  mov byte [reflow_wrap+rax],1
+  inc r13d
+  xor r14d,r14d
+  call .clear_destination
+.store:
+  mov eax,r13d
+  and eax,RMASK
+  shl eax,RBITS
+  lea rdi,[reflow_buffer+rax]
+  mov rax,[r15+r9*CELL_BYTES]
+  mov [rdi+r14*CELL_BYTES],rax
+  inc r14d
+  inc r9d
+  jmp .cell
+.row_end:
+  cmp r12d,[reflow_last]
+  je .packed
+  test ebx,ebx
+  jnz .next_source
+  inc r13d
+  xor r14d,r14d
+  call .clear_destination
+.next_source:
+  inc r12d
+  jmp .source_row
+.packed:
+  ; Keep the existing screen origin when growing; shrinking scrolls only
+  ; enough to keep the cursor visible. Do not pull history into blank rows.
+  mov ebx,[reflow_new_head]
+  mov eax,[reflow_new_y]
+  sub eax,[rows]
+  inc eax
+  cmp ebx,eax
+  cmovl ebx,eax
+.cursor_visible:
+  ; A wrapped scratch ring still contains older cells past the last output
+  ; row. Blank the rest of the new viewport before committing the buffer.
+  mov r8d,r13d
+  lea r11d,[rbx+1]
+  add r11d,[rows]
+.blank_tail:
+  inc r13d
+  cmp r13d,r11d
+  jge .tail_blank
+  call .clear_destination
+  jmp .blank_tail
+.tail_blank:
+  mov r13d,r8d
+  mov eax,r13d
+  sub eax,RING-MAXROW-1
+  xor edx,edx
+  test eax,eax
+  cmovs eax,edx
+  mov r12d,eax               ; oldest retained chronological row
+  cmp ebx,r12d
+  cmovl ebx,r12d             ; never make histcount negative on deep reflow
+  mov eax,ebx
+  sub eax,r12d
+  mov [histcount],eax
+  mov eax,ebx
+  and eax,RMASK
+  mov [head],eax
+  lea rdi,[history]
+  lea rsi,[reflow_buffer]
+  mov ecx,RING*ROWB/8
+  rep movsq
+  lea rdi,[row_wrap]
+  lea rsi,[reflow_wrap]
+  mov ecx,RING
+  rep movsb
+  mov eax,[reflow_new_y]
+  sub eax,ebx
+  mov [cursor_y],eax
+  mov eax,[reflow_new_x]
+  mov byte [wrap_next],0
+  cmp eax,[cols]
+  jl .x_ready
+  dec eax
+  mov byte [wrap_next],1
+.x_ready:
+  mov [cursor_x],eax
+  mov dword [view],0
+  mov byte [selection_active],0
+  mov byte [selecting],0
+  cmp byte [altscreen],0
+  je .done
+  mov [main_x],eax
+  mov eax,[cursor_y]
+  mov [main_y],eax
+  mov al,[wrap_next]
+  mov [main_wrap_next],al
+  mov eax,[resize_active_x]
+  mov [cursor_x],eax
+  mov eax,[resize_active_y]
+  mov [cursor_y],eax
+  mov al,[resize_active_wrap]
+  mov [wrap_next],al
+  mov dword [main_view],0
+.done:
+  pop r15
+  pop r14
+  pop r13
+  pop r12
+  pop rbx
+  ret
+.clear_destination:
+  mov eax,r13d
+  and eax,RMASK
+  mov byte [reflow_wrap+rax],0
+  shl eax,RBITS
+  lea rdi,[reflow_buffer+rax]
+  xor eax,eax
+  mov ecx,MAXCOL
+  rep stosq
   ret
 
 ; Clear only the newly exposed cells in the *active* buffer. Keep existing
@@ -4635,7 +4962,7 @@ handle_key:
   mov edx,ebx
   jmp key_escape
 .copy:
-  call copy_selection
+  call copy_clipboard
   ret
 .paste:
   call request_paste
@@ -4835,17 +5162,17 @@ handle_button_press:
   mov [sel_end_x],edx
   mov [sel_end_y],ecx
   mov byte [selecting],1
-  mov byte [selection_active],1
+  mov byte [selection_active],0
   call invalidate_all
   ret
 .middle:
-  cmp eax,2
-  jne .done
-  call request_paste
+  ; Local mouse clicks never read or write either X11 selection.
 .done:
   ret
 
 handle_button_release:
+  cmp byte [selecting],0
+  jne .normal_release
   cmp byte [mouse_mode],0
   je .normal_release
   test dword [event+XButton.state],ShiftMask
@@ -4865,7 +5192,7 @@ handle_button_release:
   mov [sel_end_x],edx
   sub ecx,[view]
   mov [sel_end_y],ecx
-  call copy_selection
+  call update_selection_active
   call invalidate_all
 .done:
   ret
@@ -4873,6 +5200,8 @@ handle_button_release:
 handle_motion:
   test dword [event+XMotion.state],Button1Mask
   jz .done
+  cmp byte [selecting],0
+  jne .normal_motion
   cmp byte [mouse_mode],0
   je .normal_motion
   test dword [event+XMotion.state],ShiftMask
@@ -4892,7 +5221,24 @@ handle_motion:
 .changed:
   mov [sel_end_x],edx
   mov [sel_end_y],ecx
+  call update_selection_active
   call invalidate_all
+.done:
+  ret
+
+; A click or motion inside the anchor cell is not a text selection.
+; Only crossing a cell boundary activates the highlight. No X11 ownership
+; or PTY input changes here: Ctrl+Shift+C is the sole copy action.
+update_selection_active:
+  mov byte [selection_active],0
+  mov eax,[sel_end_x]
+  cmp eax,[sel_anchor_x]
+  jne .multiple_cells
+  mov eax,[sel_end_y]
+  cmp eax,[sel_anchor_y]
+  je .done
+.multiple_cells:
+  mov byte [selection_active],1
 .done:
   ret
 
@@ -5008,7 +5354,7 @@ mouse_cell:
   mov edx,r8d
   ret
 
-; Selected text is converted to UTF-8 and owned as both CLIPBOARD and PRIMARY.
+; Convert the highlighted text to UTF-8 only for an explicit copy action.
 ; Selected endpoints are signed offsets from the live ring head.
 ; Read the selected content even when the viewport has moved since dragging.
 copy_selection:
@@ -5079,29 +5425,46 @@ copy_selection:
 .nextline:
   cmp r13d,[select_y1]
   je .finish
+  cmp byte [altscreen],0
+  jne .separator
+  mov eax,r13d
+  add eax,[head]
+  and eax,RMASK
+  cmp byte [row_wrap+rax],0
+  jne .next_selected_row
+.separator:
   lea rax,[clip_buffer+CLIPCAP-5]
   cmp r15,rax
   jae .finish
   mov byte [r15],10
   inc r15
+.next_selected_row:
   inc r13d
   jmp .row
 .finish:
   lea rax,[clip_buffer]
   sub r15,rax
   mov [clip_len],r15d
+  pop rbx
+.nothing:
+  ret
+
+copy_clipboard:
+  cmp byte [selection_active],0
+  je .done
+  call copy_selection
+  lea rdi,[clipboard_buffer]
+  lea rsi,[clip_buffer]
+  mov edx,[clip_len]
+  mov [clipboard_len],edx
+  ccall memcpy
   mov rdi,[dpy]
   mov rsi,[clipboard]
   mov rdx,[win]
-  xor ecx,ecx
+  mov r8,qword [event+XKey.time]
+  mov rcx,r8
   ccall XSetSelectionOwner
-  mov rdi,[dpy]
-  mov esi,1                   ; XA_PRIMARY
-  mov rdx,[win]
-  xor ecx,ecx
-  ccall XSetSelectionOwner
-  pop rbx
-.nothing:
+.done:
   ret
 
 ; edi = Unicode codepoint; append to clip_buffer through r15.
@@ -5165,15 +5528,29 @@ utf8_append:
   ret
 
 request_paste:
+  cmp byte [paste_pending],0
+  jne .done
   ; The paste is asynchronous; return to the live prompt on request.
   cmp dword [view],0
   je .live
   mov dword [view],0
   call invalidate_all
 .live:
+  mov byte [paste_pending],1
+  mov rax,[utf8_atom]
+  mov [paste_target],rax
+  jmp convert_paste
+.done:
+  ret
+
+convert_paste:
+  mov rdi,[dpy]
+  mov rsi,[win]
+  mov rdx,[paste_atom]
+  ccall XDeleteProperty
   mov rdi,[dpy]
   mov rsi,[clipboard]
-  mov rdx,[utf8_atom]
+  mov rdx,[paste_target]
   mov rcx,[paste_atom]
   mov r8,[win]
   xor r9d,r9d
@@ -5214,11 +5591,21 @@ handle_selection_request:
   mov r8d,8
   xor r9d,r9d
   lea rax,[clip_buffer]
+  mov edx,[clip_len]
+  mov [transfer_len],edx
+  mov rdx,[req_selection]
+  cmp rdx,[clipboard]
+  jne .source_ready
+  lea rax,[clipboard_buffer]
+  mov edx,[clipboard_len]
+  mov [transfer_len],edx
+.source_ready:
+  mov rdx,[req_property]
   mov [stack_save],rsp
   and rsp,-16
   sub rsp,32
   mov [rsp],rax               ; data
-  mov eax,[clip_len]
+  mov eax,[transfer_len]
   mov [rsp+8],rax             ; elements
   call XChangeProperty
   mov rsp,[stack_save]
@@ -5269,25 +5656,58 @@ handle_selection_request:
   ret
 
 handle_selection_notify:
-  cmp qword [event+XSelectionNotify.property],0
+  cmp byte [paste_pending],0
   je .done
+  mov rax,qword [event+XSelectionNotify.requestor]
+  cmp rax,[win]
+  jne .done
+  mov rax,qword [event+XSelectionNotify.selection]
+  cmp rax,[clipboard]
+  jne .done
+  mov rax,qword [event+XSelectionNotify.target]
+  cmp rax,[paste_target]
+  jne .done
+  cmp qword [event+XSelectionNotify.property],0
+  jne .received
+  cmp qword [paste_target],31
+  je paste_finish
+  mov qword [paste_target],31 ; Older owners may only offer STRING.
+  jmp convert_paste
+.received:
+  mov rax,qword [event+XSelectionNotify.property]
+  cmp rax,[paste_atom]
+  jne .done
+  jmp paste_fetch_start
+.done:
+  ret
+
+handle_property_notify:
+  cmp byte [paste_incr],0
+  je .done
+  mov rax,qword [event+32]     ; XPropertyEvent.window
+  cmp rax,[win]
+  jne .done
+  mov rax,qword [event+40]     ; atom
+  cmp rax,[paste_atom]
+  jne .done
+  cmp dword [event+56],0      ; PropertyNewValue
+  je paste_fetch_start
+.done:
+  ret
+
+paste_fetch_start:
   mov dword [paste_offset],0
-  cmp byte [bracketed],0
-  je .fetch
-  lea rsi,[bracket_start]
-  mov edx,bracket_start_len
-  call pty_write
-.fetch:
+paste_fetch:
   mov rdi,[dpy]
   mov rsi,[win]
   mov rdx,[paste_atom]
   mov ecx,[paste_offset]
-  mov r8d,16384               ; 64 KiB per request (units of 4 bytes)
-  mov r9d,1                   ; delete on final response only
+  mov r8d,16384               ; 64 KiB, offsets are in 32-bit units
+  mov r9d,1                   ; delete after reading the entire property
   mov [stack_save],rsp
   and rsp,-16
   sub rsp,64
-  mov qword [rsp],0           ; AnyPropertyType
+  mov qword [rsp],0
   lea rax,[prop_type]
   mov [rsp+8],rax
   lea rax,[prop_format]
@@ -5301,42 +5721,85 @@ handle_selection_notify:
   call XGetWindowProperty
   mov rsp,[stack_save]
   test eax,eax
-  jne .done
-  cmp qword [prop_data],0
-  je .paste_end
+  jne paste_finish
+  mov rax,[prop_type]
+  cmp rax,[incr_atom]
+  jne .text
+  cmp byte [paste_incr],0
+  jne .invalid
+  mov byte [paste_incr],1
+  mov rdi,[prop_data]
+  ccall XFree
+  mov qword [prop_data],0
+  ; Deleting the INCR header acknowledges readiness for the first chunk.
+  mov rdi,[dpy]
+  mov rsi,[win]
+  mov rdx,[paste_atom]
+  ccall XDeleteProperty
+  ret
+.text:
   cmp dword [prop_format],8
-  jne .free
+  jne .invalid
+  cmp rax,[utf8_atom]
+  je .valid
+  cmp rax,31
+  jne .invalid
+.valid:
+  cmp qword [prop_count],0
+  je .free
+  cmp byte [paste_open],0
+  jne .write
+  mov byte [paste_open],1
+  mov al,[bracketed]
+  mov [paste_bracketed],al
+  test al,al
+  jz .write
+  lea rsi,[bracket_start]
+  mov edx,bracket_start_len
+  call pty_write
+.write:
   mov rsi,[prop_data]
   mov rdx,[prop_count]
-  test rdx,rdx
-  jz .free
   call pty_write
 .free:
   mov rdi,[prop_data]
   ccall XFree
   mov qword [prop_data],0
   cmp qword [prop_after],0
-  je .paste_end
-  cmp dword [prop_format],8
-  jne .paste_end
+  je .chunk_end
   mov rax,[prop_count]
-  add rax,3
-  shr rax,2                   ; XGetWindowProperty offset in 32-bit units
+  shr rax,2
   test eax,eax
-  jz .paste_end
+  jz paste_finish
   add [paste_offset],eax
-  jmp .fetch
-.paste_end:
-  cmp byte [bracketed],0
-  je .done
+  jmp paste_fetch
+.chunk_end:
+  cmp byte [paste_incr],0
+  je paste_finish
+  cmp qword [prop_count],0
+  je paste_finish
+  ret                         ; wait for the next INCR chunk
+.invalid:
+  mov rdi,[prop_data]
+  test rdi,rdi
+  jz paste_finish
+  ccall XFree
+  mov qword [prop_data],0
+paste_finish:
+  cmp byte [paste_bracketed],0
+  je .reset
   lea rsi,[bracket_end]
   mov edx,bracket_end_len
   call pty_write
-.done:
+.reset:
+  mov byte [paste_pending],0
+  mov byte [paste_open],0
+  mov byte [paste_incr],0
+  mov byte [paste_bracketed],0
   ret
 
 section '.data' writeable
-  title db 'fasterm - FASM X11 terminal',0
+  title db 'fasterm',0
   font_spec db 'monospace:pixelsize=15:antialias=true',0
   font_bold_spec db 'monospace:pixelsize=15:antialias=true:weight=bold',0
   font_italic_spec db 'monospace:pixelsize=15:antialias=true:slant=italic',0
@@ -5347,6 +5810,7 @@ section '.data' writeable
   error_x db 'fasterm: cannot connect to X server (DISPLAY)',10,0
   error_font db 'fasterm: unable to load Xft font',10,0
   wm_del_name db 'WM_DELETE_WINDOW',0
+  incr_name db 'INCR',0
   clipboard_name db 'CLIPBOARD',0
   utf8_name db 'UTF8_STRING',0
   paste_name db 'FASTERM_PASTE',0
@@ -5502,6 +5966,12 @@ section '.bss' writeable align 4096
   present_available rb 1
   present_active rb 1
   present_busy rb 1
+  incr_atom rq 1
+  paste_target rq 1
+  paste_pending rb 1
+  paste_incr rb 1
+  paste_open rb 1
+  paste_bracketed rb 1
   clipboard rq 1
   utf8_atom rq 1
   paste_atom rq 1
@@ -5532,6 +6002,21 @@ section '.bss' writeable align 4096
   ascent rd 1
   cols rd 1
   rows rd 1
+  window_attributes rb XWINDOWATTR_BYTES
+  resize_drain_passes rb 1
+  resize_pending rb 1
+  resize_width rd 1
+  resize_height rd 1
+  resize_wrap rb 1
+  resize_active_wrap rb 1
+  resize_active_x rd 1
+  resize_active_y rd 1
+  reflow_cursor_row rd 1
+  reflow_cursor_col rd 1
+  reflow_last rd 1
+  reflow_new_head rd 1
+  reflow_new_x rd 1
+  reflow_new_y rd 1
   resize_old_rows rd 1
   resize_old_cols rd 1
   resize_row rd 1
@@ -5615,6 +6100,8 @@ section '.bss' writeable align 4096
   frame_wait rq 2                  ; ppoll relative timeout
   key_state rd 1
   keysym rq 1
+  clipboard_len rd 1
+  transfer_len rd 1
   clip_len rd 1
   selection_draw_x0 rd 1
   selection_draw_x1 rd 1
@@ -5671,7 +6158,11 @@ section '.bss' writeable align 4096
   osc_buffer rb 512
   reply_buf rb 64
   iobuf rb PTY_READ_BYTES
+  clipboard_buffer rb CLIPCAP
   clip_buffer rb CLIPCAP
+  row_wrap rb RING
+  reflow_wrap rb RING
+  reflow_buffer rb RING*ROWB
   align 4096
   alternate rb MAXROW*ROWB
   history rb RING*ROWB

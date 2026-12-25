@@ -113,12 +113,12 @@ def stop(*procs):
             except subprocess.TimeoutExpired: p.kill()
 
 
-def test_paste(d, directory):
+def test_paste(d, directory, owner_source=OWNER):
     # >64 KiB XGetWindowProperty transfer and much greater than PTY input queue.
     payload = b'PASTE-BEGIN|' + b'0123456789abcdef' * 13000 + b'|PASTE-END'
     (directory / 'payload').write_bytes(payload)
     child = make_fixture(directory, 'paste_child.py', PASTE_CHILD)
-    owner = make_fixture(directory, 'owner.py', OWNER)
+    owner = make_fixture(directory, 'owner.py', owner_source)
     term = start_test([child, str(directory)])
     clipboard = subprocess.Popen([sys.executable, '-u', owner, str(directory)],
                                  stderr=subprocess.PIPE)
